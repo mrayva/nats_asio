@@ -767,6 +767,190 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
     co_return ok;
 }
 
+// Guards against a real bug found via nats_sidecar's subscription_registry
+// (a KV-backed create-or-adopt dedup registry, see that repo's own
+// subscription_registry.cpp::resolve_id): at K=16000 concurrent subscribe
+// requests fanned out to a 12-instance fleet (each instance its own
+// connection, all racing the same shared registry KV bucket), 2 requests
+// logged a "hash collision" - a losing racer's kv_get, after its kv_create
+// returned already_exists, came back with a value that did NOT belong to the
+// key it queried. Independently recomputing the real 64-bit FNV-1a hash of
+// both the winning and losing racers' expressions confirmed this was NOT a
+// genuine hash collision (astronomically unlikely at n=16000 anyway) - the
+// value returned for one key's kv_get hashed to a completely different key.
+// That points at cross-talk somewhere in the request/reply path, either
+// client-side or server-side. A single-connection version of this test
+// (64-way in-flight, one connection) did NOT reproduce it - the real
+// failure's concurrency shape is multiple INDEPENDENT connections racing the
+// same bucket/keys, a genuinely different (and more realistic) race than any
+// one connection's own internal coroutine interleaving, so this test spreads
+// racers across multiple real connections instead of funneling them through
+// one, to match production.
+asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
+    asio::io_context& ioc, const std::string& host, uint16_t port,
+    std::shared_ptr<spdlog::logger> log) {
+    constexpr int num_conns = 12;
+    std::vector<nats_asio::iconnection_sptr> conns;
+    for (int i = 0; i < num_conns; ++i) {
+        conns.push_back(nats_asio::connect(ioc, host, port));
+    }
+
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 100; ++i) {
+        bool all_connected = std::all_of(conns.begin(), conns.end(),
+                                          [](auto& c) { return c->is_connected(); });
+        if (all_connected) break;
+        timer.expires_after(std::chrono::milliseconds(50));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    if (!std::all_of(conns.begin(), conns.end(), [](auto& c) { return c->is_connected(); })) {
+        log->error("could not connect all {} connections to nats-server", num_conns);
+        co_return false;
+    }
+
+    const std::string bucket = "regression_kv_create_scale";
+    const std::string stream = "KV_" + bucket;
+
+    {
+        std::string create_payload =
+            "{\"name\":\"" + stream + "\",\"subjects\":[\"$KV." + bucket +
+            ".>\"],\"retention\":\"limits\",\"max_msgs_per_subject\":10,\"discard\":\"new\","
+            "\"storage\":\"file\",\"num_replicas\":1,\"allow_direct\":true,"
+            "\"allow_rollup_hdrs\":true}";
+        std::span<const char> payload(create_payload.data(), create_payload.size());
+        auto [resp, s] = co_await conns[0]->request("$JS.API.STREAM.CREATE." + stream, payload,
+                                                     std::chrono::milliseconds(5000));
+        (void)resp;
+        if (s.failed()) {
+            log->error("failed to create KV bucket stream: {}", s.error());
+            for (auto& c : conns) c->stop();
+            co_return false;
+        }
+    }
+
+    constexpr int num_keys = 4000;
+    // Every one of the 12 fleet instances fans out and independently attempts
+    // EVERY expression (that's what "fanout delivery" means in
+    // run_cycle_setmember.sh's own comment) - so each key here is raced by
+    // all 12 connections, not a subset, matching production exactly rather
+    // than approximating it.
+    constexpr int racers_per_key = num_conns;
+    // bulk_subscribe.py's own --concurrency 64 bounds outstanding CLIENT
+    // requests, but each one fans out to all 12 instances at once - so real
+    // concurrent registry load is up to 64*12, not 64.
+    constexpr int max_in_flight = 64 * num_conns;
+    const int total_ops = num_keys * racers_per_key;
+
+    auto in_flight = std::make_shared<std::atomic<int>>(0);
+    auto cross_talk = std::make_shared<std::atomic<int>>(0);
+    auto other_failures = std::make_shared<std::atomic<int>>(0);
+    auto completed = std::make_shared<std::atomic<int>>(0);
+
+    for (int k = 0; k < num_keys; ++k) {
+        std::string key = fmt::format("key{}", k);
+        std::string expected_value = fmt::format("value-for-key{}", k);
+        for (int r = 0; r < racers_per_key; ++r) {
+            while (in_flight->load(std::memory_order_relaxed) >= max_in_flight) {
+                timer.expires_after(std::chrono::milliseconds(2));
+                co_await timer.async_wait(asio::use_awaitable);
+            }
+            in_flight->fetch_add(1, std::memory_order_relaxed);
+            auto conn = conns[r];
+            asio::co_spawn(
+                ioc,
+                [conn, bucket, key, expected_value, in_flight, cross_talk, other_failures,
+                 completed]() -> asio::awaitable<void> {
+                    std::span<const char> vspan(expected_value.data(), expected_value.size());
+                    auto [rev, create_s] = co_await conn->kv_create(
+                        bucket, key, vspan, std::chrono::milliseconds(5000));
+                    (void)rev;
+                    if (create_s.failed()) {
+                        if (create_s.code() != nats_asio::error_code::already_exists) {
+                            other_failures->fetch_add(1, std::memory_order_relaxed);
+                            in_flight->fetch_sub(1, std::memory_order_relaxed);
+                            completed->fetch_add(1, std::memory_order_relaxed);
+                            co_return;
+                        }
+                        auto [entry, get_s] = co_await conn->kv_get(
+                            bucket, key, std::chrono::milliseconds(5000));
+                        std::string got(entry.value.begin(), entry.value.end());
+                        if (get_s.failed() || got != expected_value) {
+                            cross_talk->fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    in_flight->fetch_sub(1, std::memory_order_relaxed);
+                    completed->fetch_add(1, std::memory_order_relaxed);
+                    co_return;
+                },
+                asio::detached);
+        }
+    }
+
+    for (int i = 0; i < 3000 && completed->load(std::memory_order_relaxed) < total_ops; ++i) {
+        timer.expires_after(std::chrono::milliseconds(10));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+
+    // Final independent re-read of every key (also windowed, same
+    // concurrency shape) catches storage-level corruption - a value actually
+    // persisted under the wrong key - as distinct from transport-level
+    // cross-talk above (a get reply misdelivered to the wrong waiter, while
+    // the store itself is fine).
+    auto verify_in_flight = std::make_shared<std::atomic<int>>(0);
+    auto storage_mismatches = std::make_shared<std::atomic<int>>(0);
+    auto verify_completed = std::make_shared<std::atomic<int>>(0);
+    for (int k = 0; k < num_keys; ++k) {
+        std::string key = fmt::format("key{}", k);
+        std::string expected_value = fmt::format("value-for-key{}", k);
+        while (verify_in_flight->load(std::memory_order_relaxed) >= max_in_flight) {
+            timer.expires_after(std::chrono::milliseconds(2));
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        verify_in_flight->fetch_add(1, std::memory_order_relaxed);
+        auto conn = conns[k % num_conns];
+        asio::co_spawn(
+            ioc,
+            [conn, bucket, key, expected_value, verify_in_flight, storage_mismatches,
+             verify_completed]() -> asio::awaitable<void> {
+                auto [entry, get_s] = co_await conn->kv_get(
+                    bucket, key, std::chrono::milliseconds(5000));
+                std::string got(entry.value.begin(), entry.value.end());
+                if (get_s.failed() || got != expected_value) {
+                    storage_mismatches->fetch_add(1, std::memory_order_relaxed);
+                }
+                verify_in_flight->fetch_sub(1, std::memory_order_relaxed);
+                verify_completed->fetch_add(1, std::memory_order_relaxed);
+                co_return;
+            },
+            asio::detached);
+    }
+    for (int i = 0; i < 3000 && verify_completed->load(std::memory_order_relaxed) < num_keys; ++i) {
+        timer.expires_after(std::chrono::milliseconds(10));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+
+    bool ok = completed->load() == total_ops && verify_completed->load() == num_keys &&
+              cross_talk->load() == 0 && other_failures->load() == 0 &&
+              storage_mismatches->load() == 0;
+    if (!ok) {
+        log->error("completed={}/{} verify_completed={}/{} cross_talk={} other_failures={} "
+                   "storage_mismatches={}",
+                   completed->load(), total_ops, verify_completed->load(), num_keys,
+                   cross_talk->load(), other_failures->load(), storage_mismatches->load());
+    }
+
+    {
+        std::span<const char> empty;
+        auto [resp, s] = co_await conns[0]->request("$JS.API.STREAM.DELETE." + stream, empty,
+                                                     std::chrono::milliseconds(3000));
+        (void)resp;
+        (void)s;
+    }
+
+    for (auto& c : conns) c->stop();
+    co_return ok;
+}
+
 namespace {
 // Returns the "subjects" list from a stream's current config, or nullopt if
 // the stream doesn't exist / the request failed.
@@ -954,6 +1138,8 @@ int main() {
                       kv_get_returns_latest_value_and_reports_missing_keys) && all_ok;
     all_ok = run_case("concurrent_request_and_kv_ops_from_multiple_threads_are_safe", host, port,
                       log, concurrent_request_and_kv_ops_from_multiple_threads_are_safe) && all_ok;
+    all_ok = run_case("concurrent_kv_create_at_scale_never_cross_talks", host, port, log,
+                      concurrent_kv_create_at_scale_never_cross_talks) && all_ok;
     all_ok = run_case("ensure_stream_for_subject_creates_updates_and_leaves_existing_subjects",
                       host, port, log,
                       ensure_stream_for_subject_creates_updates_and_leaves_existing_subjects) &&
