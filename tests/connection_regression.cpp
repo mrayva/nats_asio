@@ -29,14 +29,17 @@ std::string read_line(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
     return line;
 }
 
-// Reads the client's handshake: the CONNECT line, which the client always follows with a PING
-// (the server only pushes INFO updates to a client once it has answered a first PING).
+// Serves the client's handshake: reads the CONNECT line and the PING that always follows it (the
+// server only pushes INFO updates to a client once it has answered a first PING), and answers
+// the PING - the client counts itself connected only on that PONG.
 std::string read_connect(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
                          asio::error_code& ec) {
     auto connect = read_line(socket, buffer, ec);
     if (ec) return connect;
     const auto ping = read_line(socket, buffer, ec);
-    if (!ec && ping != "PING") ADD_FAILURE() << "expected PING after CONNECT, got: " << ping;
+    if (ec) return connect;
+    if (ping != "PING") ADD_FAILURE() << "expected PING after CONNECT, got: " << ping;
+    asio::write(socket, asio::buffer(std::string_view("PONG\r\n")), ec);
     return connect;
 }
 
@@ -1034,11 +1037,14 @@ namespace {
 // A fake server on its own acceptor: serves up to `connections` clients one after another
 // (INFO with optional extra fields, read CONNECT, then hold the connection until `release` is
 // set or close it straight away when `close_after_connect`). Accept is polled with a deadline.
+// `handshake_reply`, when set, is sent after CONNECT and PING instead of the PONG; one starting
+// with -ERR rejects the client (the connection is closed and not counted as served).
 struct fake_cluster_node {
     asio::io_context ioc;
     asio::ip::tcp::acceptor acceptor{ioc, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0)};
     std::atomic<int> served{0};
     std::atomic<bool> release{false};
+    std::string handshake_reply;
     std::thread thread;
 
     void run(int connections, std::string info_extra, bool close_after_connect) {
@@ -1061,7 +1067,17 @@ struct fake_cluster_node {
                     "INFO {\"max_payload\":1048576,\"headers\":true" + info_extra + "}\r\n";
                 asio::write(socket, asio::buffer(info), ec);
                 asio::streambuf buffer;
-                (void)read_connect(socket, buffer, ec);
+                if (handshake_reply.empty()) {
+                    (void)read_connect(socket, buffer, ec);
+                } else {
+                    (void)read_line(socket, buffer, ec); // CONNECT
+                    (void)read_line(socket, buffer, ec); // PING
+                    asio::write(socket, asio::buffer(handshake_reply), ec);
+                    if (handshake_reply.starts_with("-ERR")) {
+                        socket.close(ec);
+                        continue;
+                    }
+                }
                 if (ec)
                     return;
                 served.fetch_add(1);
@@ -1083,9 +1099,10 @@ struct fake_cluster_node {
 };
 
 // Runs a client with `config` until it has connected `want` times (or `max_time` passes);
-// returns the server it was connected to each time.
+// returns the server it was connected to each time. Error callback messages go to `errors`.
 std::vector<std::string> run_pool_client(connect_config config, int want,
-                                         std::chrono::milliseconds max_time) {
+                                         std::chrono::milliseconds max_time,
+                                         std::vector<std::string>* errors = nullptr) {
     asio::io_context ioc;
     std::vector<std::string> connected_to;
     auto conn = create_connection(
@@ -1097,7 +1114,11 @@ std::vector<std::string> run_pool_client(connect_config config, int want,
             co_return;
         },
         [](iconnection&) -> asio::awaitable<void> { co_return; },
-        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+        [errors](iconnection&, string_view error) -> asio::awaitable<void> {
+            if (errors) errors->emplace_back(error);
+            co_return;
+        },
+        std::nullopt);
     config.retry_jitter_factor = 0;
     conn->start(config);
     ioc.run_for(max_time);
@@ -1128,6 +1149,61 @@ TEST(server_pool, initial_connect_skips_a_dead_server_without_backing_off) {
     ASSERT_EQ(connected.size(), 1u);
     EXPECT_EQ(connected[0], b.address());
     EXPECT_LT(elapsed, std::chrono::seconds(2));
+}
+
+// A server that rejects the client (bad credentials, ...) answers CONNECT with -ERR. That is a
+// failed connection attempt, reported with the server's reason, and the client moves on to the
+// next server at once. It used to count as connected the moment CONNECT was written - the
+// connected callback ran, then the disconnect followed - and never got past that server.
+TEST(server_pool, moves_on_from_a_server_that_rejects_the_connection) {
+    fake_cluster_node a;
+    a.handshake_reply = "-ERR 'Authorization Violation'\r\n";
+    a.run(1, "", true);
+    fake_cluster_node b;
+    b.run(1, "", false);
+    connect_config config;
+    config.servers = {a.address(), b.address()};
+    config.retry_initial_delay_ms = 10000;
+    std::vector<std::string> errors;
+    const auto start = std::chrono::steady_clock::now();
+    auto connected = run_pool_client(config, 1, std::chrono::seconds(3), &errors);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    ASSERT_EQ(connected.size(), 1u);
+    EXPECT_EQ(connected[0], b.address());
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+    ASSERT_FALSE(errors.empty());
+    EXPECT_NE(errors[0].find("server rejected the connection: 'Authorization Violation'"),
+              std::string::npos)
+        << errors[0];
+}
+
+// verbose: the server acknowledges CONNECT with +OK before the PONG.
+TEST(connection_handshake, accepts_ok_before_the_pong) {
+    fake_cluster_node a;
+    a.handshake_reply = "+OK\r\nPONG\r\n";
+    a.run(1, "", false);
+    connect_config config;
+    config.servers = {a.address()};
+    config.verbose = true;
+    auto connected = run_pool_client(config, 1, std::chrono::seconds(3));
+    ASSERT_EQ(connected.size(), 1u);
+    EXPECT_EQ(connected[0], a.address());
+}
+
+// A server that never answers the PING: the connect deadline ends the attempt.
+TEST(connection_handshake, gives_up_on_a_server_that_never_answers) {
+    fake_cluster_node a;
+    a.handshake_reply = "+OK\r\n"; // no PONG
+    a.run(1, "", false);
+    connect_config config;
+    config.servers = {a.address()};
+    config.connect_timeout_ms = 300;
+    config.retry_initial_delay_ms = 10000;
+    std::vector<std::string> errors;
+    auto connected = run_pool_client(config, 1, std::chrono::milliseconds(1500), &errors);
+    EXPECT_TRUE(connected.empty());
+    ASSERT_FALSE(errors.empty());
+    EXPECT_NE(errors[0].find("connect timed out"), std::string::npos) << errors[0];
 }
 
 // The server the client is on goes away for good: it must fail over to another configured one.

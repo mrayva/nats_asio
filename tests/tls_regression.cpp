@@ -22,8 +22,8 @@ using namespace nats_asio_test_certs;
 using tcp = asio::ip::tcp;
 
 // Accepts up to `connections` clients, one after another: sends INFO in plaintext, completes the
-// server side of the TLS handshake, reads the CONNECT line through TLS, then closes. Counts the
-// connections whose CONNECT arrived. The accept is polled against a deadline so a client that
+// server side of the TLS handshake, reads CONNECT and PING through TLS and answers the PING, then
+// closes. Counts the connections whose CONNECT arrived. The accept is polled against a deadline so a client that
 // never (re)connects fails the test instead of hanging it.
 struct tls_fake_server {
     asio::io_context ioc;
@@ -61,11 +61,14 @@ struct tls_fake_server {
                     continue;
                 }
                 handshakes.fetch_add(1);
+                // CONNECT and the PING after it; answered, so the client counts as connected.
                 asio::streambuf buf;
-                asio::read_until(stream, buf, "\r\n", ec);
+                asio::read_until(stream, buf, "PING\r\n", ec);
                 std::string line(asio::buffers_begin(buf.data()), asio::buffers_end(buf.data()));
-                if (!ec && line.starts_with("CONNECT "))
+                if (!ec && line.starts_with("CONNECT ")) {
                     connects.fetch_add(1);
+                    asio::write(stream, asio::buffer(std::string_view("PONG\r\n")), ec);
+                }
                 stream.next_layer().close(ec);
             }
         });

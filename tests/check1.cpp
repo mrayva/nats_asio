@@ -733,7 +733,9 @@ void expect_malformed_frame_disconnects(const std::string& malformed,
         const std::string info = "INFO {\"max_payload\":1048576}\r\n";
         asio::write(socket, asio::buffer(info), ec);
         asio::streambuf connect_buf;
-        asio::read_until(socket, connect_buf, "\r\n", ec);
+        // CONNECT and the PING after it; the client is connected once the PING is answered.
+        asio::read_until(socket, connect_buf, "PING\r\n", ec);
+        if (!ec) asio::write(socket, asio::buffer(std::string_view("PONG\r\n")), ec);
         if (ec) {
             server_ok.store(false, std::memory_order_relaxed);
             return;
@@ -819,7 +821,9 @@ TEST(connection_lifecycle, drain_closes_connection_from_outside_strand) {
         const std::string info = "INFO {\"max_payload\":1048576}\r\n";
         asio::write(socket, asio::buffer(info), ec);
         asio::streambuf connect_buf;
-        asio::read_until(socket, connect_buf, "\r\n", ec);
+        // CONNECT and the PING after it; the client is connected once the PING is answered.
+        asio::read_until(socket, connect_buf, "PING\r\n", ec);
+        if (!ec) asio::write(socket, asio::buffer(std::string_view("PONG\r\n")), ec);
         if (ec) {
             return;
         }

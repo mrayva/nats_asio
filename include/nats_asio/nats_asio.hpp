@@ -5523,6 +5523,50 @@ private:
                 co_return write_status;
             }
 
+            // Connected only once the server answers the PING sent with CONNECT. Reporting the
+            // connection as up as soon as CONNECT was written made a server that rejects the
+            // client (bad credentials, ...) look like a connect followed by a disconnect, every
+            // time: the connected callback ran, the client stayed on that server and never moved
+            // on to the next one. The connect deadline above still bounds this wait.
+            for (;;) {
+                co_await asio::async_read_until(m_socket, m_buf, std::string(protocol::crlf),
+                                                use_awaitable);
+                std::string line;
+                {
+                    std::istream lines(&m_buf);
+                    std::getline(lines, line);
+                }
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+
+                if (line == protocol::op_pong) {
+                    break;
+                }
+                if (line.starts_with(protocol::op_err)) {
+                    std::string_view reason(line);
+                    reason.remove_prefix(protocol::op_err.size());
+                    while (!reason.empty() && reason.front() == ' ') reason.remove_prefix(1);
+                    co_return status(error_code::protocol_error,
+                                     fmt::format("server rejected the connection: {}", reason));
+                }
+                if (line == protocol::op_ok) {
+                    continue; // verbose mode acknowledging CONNECT
+                }
+                if (line == protocol::op_ping) {
+                    co_await on_ping();
+                    continue;
+                }
+                if (line.starts_with(protocol::op_info) &&
+                    (line.size() == protocol::op_info.size() ||
+                     line[protocol::op_info.size()] == ' ')) {
+                    co_await on_info(line.size() > protocol::op_info.size()
+                                         ? string_view(line).substr(protocol::op_info.size() + 1)
+                                         : string_view{});
+                    continue;
+                }
+                co_return status(error_code::protocol_error,
+                                 fmt::format("unexpected reply to CONNECT: {}", line));
+            }
+
             co_return status{};
         } catch (const std::system_error& e) {
             if (timed_out) {

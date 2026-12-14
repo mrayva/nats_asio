@@ -541,6 +541,45 @@ TEST(server_topology, reports_lame_duck_mode_before_failing_over) {
     });
 }
 
+// The first server rejects the client's credentials. The client must not count that as a
+// connection: it reports the server's reason and moves straight on to the next server (the
+// reconnect backoff is set far beyond the time allowed).
+TEST(server_topology, moves_on_from_a_server_that_rejects_the_credentials) {
+    REQUIRE_NATS_SERVER();
+    temp_dir dir;
+    const auto ports = free_ports(2);
+    server_process guarded({"-a", "127.0.0.1", "-p", std::to_string(ports[0]), "--user", "app",
+                            "--pass", "right-password"},
+                           dir.path / "guarded.log");
+    server_process open({"-a", "127.0.0.1", "-p", std::to_string(ports[1])}, dir.path / "open.log");
+    ASSERT_TRUE(wait_for([&] { return accepts_connections(ports[0]) && accepts_connections(ports[1]); },
+                         10s));
+
+    run_on_io([&](asio::io_context& ioc) -> asio::awaitable<void> {
+        client a(ioc, std::nullopt);
+        auto config = fast_retry_config(ports[0]);
+        config.servers = {local(ports[0]), local(ports[1])};
+        config.discover_servers = false;
+        config.retry_initial_delay_ms = 30000;
+        config.user = "app";
+        config.password = "wrong-password";
+        a.conn->start(config);
+
+        const bool connected = co_await eventually([&] { return a.ev->connects >= 1; }, 3s);
+        if (!connected) {
+            ADD_FAILURE() << "never connected: " << a.ev->describe();
+            co_return;
+        }
+        EXPECT_EQ(a.ev->connects, 1);
+        EXPECT_EQ(a.conn->connected_server(), local(ports[1]));
+        CO_REQUIRE(!a.ev->errors.empty());
+        EXPECT_NE(a.ev->errors[0].find("Authorization Violation"), std::string::npos)
+            << a.ev->errors[0];
+        EXPECT_TRUE(co_await serve_echo(*a.conn, "topology.echo"));
+        EXPECT_TRUE(co_await echo_round_trip(*a.conn, "topology.echo", "after"));
+    });
+}
+
 // Discovery off: the client may only use the servers it was given, and has to move on to the
 // next one in the list when the first goes away.
 TEST(server_topology, fails_over_along_an_explicit_server_list) {
