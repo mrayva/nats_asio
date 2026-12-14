@@ -5206,6 +5206,17 @@ private:
                     }
                 });
             }
+            // Lame duck mode: the server is shutting down gracefully and closes this connection
+            // after its grace period (10 s by default). Nothing to do about it - the reconnect
+            // that follows moves on to another server, and this one already refuses new clients -
+            // but say so, so the application can tell why that disconnect happens. Once per
+            // connection: the server's later INFO updates carry the flag again.
+            if (parser.get_bool("ldm") && !m_lame_duck_reported) {
+                m_lame_duck_reported = true;
+                co_await on_error(fmt::format(
+                    "server {} entered lame duck mode and will close this connection shortly",
+                    connected_server()));
+            }
         } else {
             std::string err_msg = fmt::format("failed to parse INFO from server: {}", parser.error());
             co_await on_error(err_msg);
@@ -5679,6 +5690,7 @@ private:
                     std::lock_guard<std::mutex> lock(m_connected_server_mutex);
                     m_connected_server = server.to_string();
                 }
+                m_lame_duck_reported = false;
 
                 // Update stats for reconnection
                 if (m_stats.reconnect_count.load(std::memory_order_relaxed) > 0 ||
@@ -6090,6 +6102,7 @@ private:
     // Server pool (strand only) - see connect_config::servers / discover_servers.
     std::vector<server_address> m_servers;
     std::size_t m_server_index{0};
+    bool m_lame_duck_reported{false}; // on_info reported this connection's server's lame duck mode
     bool m_discover_servers{true};
     std::string m_tls_name_for_discovered;
     mutable std::mutex m_connected_server_mutex;

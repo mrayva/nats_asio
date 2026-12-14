@@ -7,6 +7,7 @@
 // Needs NATS_SERVER_BIN=<path to a nats-server binary>; every test skips without it (CI sets it).
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <asio.hpp>
 #include <chrono>
 #include <cstdlib>
@@ -121,6 +122,10 @@ public:
     server_process(const server_process&) = delete;
     server_process& operator=(const server_process&) = delete;
 
+    void signal(int sig) {
+        if (m_pid > 0) ::kill(m_pid, sig);
+    }
+
     void kill() {
         if (m_pid > 0) {
             ::kill(m_pid, SIGKILL);
@@ -160,6 +165,7 @@ struct cluster {
     std::vector<uint16_t> client_ports;
     std::vector<uint16_t> route_ports;
     std::string routes;
+    std::vector<std::string> extra_args; // added to every node started from now on
     std::vector<std::unique_ptr<server_process>> nodes;
 
     explicit cluster(int n, int started = -1) {
@@ -175,11 +181,11 @@ struct cluster {
 
     void start(std::size_t i) {
         const std::string name = "node" + std::to_string(i + 1);
-        nodes[i] = std::make_unique<server_process>(
-            std::vector<std::string>{"-a", "127.0.0.1", "-p", std::to_string(client_ports[i]),
-                                     "--cluster", "nats://" + local(route_ports[i]),
-                                     "--cluster_name", "topology", "--routes", routes, "-n", name},
-            dir.path / (name + ".log"));
+        std::vector<std::string> args{"-a", "127.0.0.1", "-p", std::to_string(client_ports[i]),
+                                      "--cluster", "nats://" + local(route_ports[i]),
+                                      "--cluster_name", "topology", "--routes", routes, "-n", name};
+        args.insert(args.end(), extra_args.begin(), extra_args.end());
+        nodes[i] = std::make_unique<server_process>(std::move(args), dir.path / (name + ".log"));
     }
 
     // Every node accepts clients. The routes may still be forming: a test proves the ones it
@@ -301,6 +307,32 @@ asio::awaitable<bool> echo_round_trip(iconnection& conn, const std::string& subj
     }
     ADD_FAILURE() << "request on " << subject << " never answered: " << last_error;
     co_return false;
+}
+
+// Until a message published through `to` reaches a subscriber on `from`: the route between their
+// nodes is up (and with it the INFO update that tells `from`'s clients about `to`'s node).
+asio::awaitable<bool> route_is_up(asio::io_context& ioc, iconnection& from, iconnection& to) {
+    auto received = std::make_shared<int>(0);
+    auto sub = co_await from.subscribe(
+        "topology.route_probe",
+        [received](string_view, optional<string_view>, std::span<const char>)
+            -> asio::awaitable<void> {
+            ++*received;
+            co_return;
+        });
+    if (sub.second.failed()) co_return false;
+    static const std::string body = "probe";
+    co_return co_await eventually(
+        [&] {
+            if (*received > 0) return true;
+            asio::co_spawn(ioc,
+                           to.publish("topology.route_probe",
+                                      std::span<const char>(body.data(), body.size()),
+                                      std::nullopt),
+                           asio::detached);
+            return false;
+        },
+        10s);
 }
 
 // Runs `body` on its own io_context and fails the test if it hasn't finished within `limit`.
@@ -451,6 +483,61 @@ TEST(server_topology, learns_about_a_node_that_joins_after_it_connected) {
             co_return;
         }
         EXPECT_EQ(a.conn->connected_server(), local(nodes.client_ports[1]));
+    });
+}
+
+// A server shutting down gracefully (lame duck mode, SIGUSR2) announces it in an INFO update,
+// then closes its clients after a grace period. The client reports it through the error callback
+// - once, and before the disconnect, so the application can tell why that happens - and then
+// fails over to another node as usual.
+TEST(server_topology, reports_lame_duck_mode_before_failing_over) {
+    REQUIRE_NATS_SERVER();
+    cluster nodes(2, /*started=*/0);
+    const auto conf = nodes.dir.path / "lame_duck.conf";
+    // Grace period 1 s instead of 10 s; the duration has a 30 s minimum but with a single client
+    // only the grace period matters.
+    std::ofstream(conf) << "lame_duck_grace_period: \"1s\"\nlame_duck_duration: \"30s\"\n";
+    nodes.extra_args = {"-c", conf.string()};
+    nodes.start(0);
+    nodes.start(1);
+    ASSERT_TRUE(nodes.wait_ready(15s)) << nodes.logs();
+
+    run_on_io([&](asio::io_context& ioc) -> asio::awaitable<void> {
+        client a(ioc, std::nullopt);
+        a.conn->start(fast_retry_config(nodes.client_ports[0]));
+        CO_REQUIRE(co_await eventually([&] { return a.ev->connects == 1; }, 5s));
+        // Node 1 can only point its clients elsewhere once its route to node 2 is up.
+        client b(ioc, std::nullopt);
+        auto b_config = fast_retry_config(nodes.client_ports[1]);
+        b_config.discover_servers = false;
+        b.conn->start(b_config);
+        CO_REQUIRE(co_await eventually([&] { return b.ev->connects == 1; }, 5s));
+        CO_REQUIRE(co_await route_is_up(ioc, *a.conn, *b.conn));
+
+        auto lame_duck_reports = [&] {
+            return std::count_if(a.ev->errors.begin(), a.ev->errors.end(), [](const auto& e) {
+                return e.find("lame duck") != std::string::npos;
+            });
+        };
+        nodes.nodes[0]->signal(SIGUSR2);
+
+        const bool reported = co_await eventually([&] { return lame_duck_reports() > 0; }, 5s);
+        if (!reported) {
+            ADD_FAILURE() << "lame duck mode not reported: " << a.ev->describe() << "\n"
+                          << nodes.logs();
+            co_return;
+        }
+        EXPECT_EQ(a.ev->disconnects, 0) << "reported only after the disconnect";
+        EXPECT_NE(a.ev->errors.back().find(local(nodes.client_ports[0])), std::string::npos)
+            << a.ev->errors.back();
+
+        const bool reconnected = co_await eventually([&] { return a.ev->connects == 2; }, 10s);
+        if (!reconnected) {
+            ADD_FAILURE() << "no failover after lame duck mode: " << a.ev->describe();
+            co_return;
+        }
+        EXPECT_EQ(a.conn->connected_server(), local(nodes.client_ports[1]));
+        EXPECT_EQ(lame_duck_reports(), 1) << a.ev->describe();
     });
 }
 
