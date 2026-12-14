@@ -5499,6 +5499,12 @@ private:
             wait.expires_after(std::chrono::milliseconds(1));
             co_await wait.async_wait(asio::as_tuple(asio::use_awaitable));
         }
+        // Retire the old stream through a temporary instead of assigning over it: asio's
+        // ssl::detail::engine move-assignment (asio 1.32) overwrites its SSL and BIO handles
+        // without freeing them, so assigning straight over m_socket leaked the previous
+        // connection's whole OpenSSL state on every reconnect. Moving out first lets the
+        // temporary's destructor free them; the assignment then overwrites an empty engine.
+        { auto retired = std::move(m_socket); }
         m_socket = uni_socket<SocketType>(m_io, *m_ssl_ctx);
         auto& stream = m_socket.socket();
         asio::error_code ec;

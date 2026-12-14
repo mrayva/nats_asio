@@ -625,13 +625,16 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
     const std::string bucket = "regression_concurrent_kv";
     const std::string stream = "KV_" + bucket;
 
-    // Echo responder for the request() stress, on the same connection.
+    // Echo responder for the request() stress, on the same connection. Captures the connection
+    // by raw pointer: a shared_ptr stored in the connection's own subscription would keep the
+    // connection alive forever (a reference cycle - LeakSanitizer reports the whole connection).
     auto [sub, sub_status] = co_await conn->subscribe(
         subject,
-        [conn](nats_asio::string_view /*s*/, nats_asio::optional<nats_asio::string_view> reply_to,
-              std::span<const char> payload) -> asio::awaitable<void> {
+        [c = conn.get()](nats_asio::string_view /*s*/,
+                         nats_asio::optional<nats_asio::string_view> reply_to,
+                         std::span<const char> payload) -> asio::awaitable<void> {
             if (reply_to) {
-                co_await conn->publish(*reply_to, payload, std::nullopt);
+                co_await c->publish(*reply_to, payload, std::nullopt);
             }
             co_return;
         });
@@ -886,7 +889,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
         }
     }
 
-    for (int i = 0; i < 3000 && completed->load(std::memory_order_relaxed) < total_ops; ++i) {
+    // Up to 200 s: the 48,000 operations take a few seconds normally but close to a minute under
+    // ThreadSanitizer, more on a small CI runner. Returns as soon as they are all done.
+    for (int i = 0; i < 20000 && completed->load(std::memory_order_relaxed) < total_ops; ++i) {
         timer.expires_after(std::chrono::milliseconds(10));
         co_await timer.async_wait(asio::use_awaitable);
     }
@@ -1327,13 +1332,22 @@ asio::awaitable<bool> push_consumer_handles_heartbeats_and_flow_control(
 // connection's lifetime start to finish) under a hard timeout, and prints a
 // PASS/FAIL line matching nats_tool_integration.sh's convention.
 bool run_case(const std::string& name, const std::string& host, uint16_t port,
-              const std::shared_ptr<spdlog::logger>& log, test_case_fn test_fn) {
+              const std::shared_ptr<spdlog::logger>& log, test_case_fn test_fn,
+              std::chrono::seconds limit = std::chrono::seconds(20)) {
+    // LIVE_CASE=<name> runs just that case (e.g. to look at one case under a sanitizer).
+    if (const char* only = std::getenv("LIVE_CASE"); only && name != only) {
+        return true;
+    }
     asio::io_context ioc;
     bool result = false;
     asio::steady_timer hard_timeout(ioc);
-    hard_timeout.expires_after(std::chrono::seconds(20));
+    hard_timeout.expires_after(limit);
+    bool hard_timeout_fired = false;
     hard_timeout.async_wait([&](const asio::error_code& ec) {
-        if (!ec) ioc.stop();
+        if (!ec) {
+            hard_timeout_fired = true;
+            ioc.stop();
+        }
     });
 
     asio::co_spawn(ioc,
@@ -1345,7 +1359,9 @@ bool run_case(const std::string& name, const std::string& host, uint16_t port,
 
     ioc.run();
 
-    std::cout << (result ? "PASS" : "FAIL") << ": " << name << "\n";
+    std::cout << (result ? "PASS" : "FAIL") << ": " << name
+              << (hard_timeout_fired ? " (hit the " + std::to_string(limit.count()) + " s limit)" : "")
+              << std::endl;
     return result;
 }
 
@@ -1378,8 +1394,10 @@ int main() {
                       kv_get_returns_latest_value_and_reports_missing_keys) && all_ok;
     all_ok = run_case("concurrent_request_and_kv_ops_from_multiple_threads_are_safe", host, port,
                       log, concurrent_request_and_kv_ops_from_multiple_threads_are_safe) && all_ok;
+    // Heavy (48,000 KV operations): far slower under the sanitizer builds than the 20 s default.
     all_ok = run_case("concurrent_kv_create_at_scale_never_cross_talks", host, port, log,
-                      concurrent_kv_create_at_scale_never_cross_talks) && all_ok;
+                      concurrent_kv_create_at_scale_never_cross_talks,
+                      std::chrono::seconds(240)) && all_ok;
     all_ok = run_case("ensure_stream_for_subject_creates_updates_and_leaves_existing_subjects",
                       host, port, log,
                       ensure_stream_for_subject_creates_updates_and_leaves_existing_subjects) &&

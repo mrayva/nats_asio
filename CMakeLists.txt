@@ -321,10 +321,12 @@ if(NATS_ASIO_BUILD_TESTS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
     )
     add_test(NAME live_server_regression COMMAND live_server_regression)
+    # Above the sum of run_case's per-case limits (nine 20 s cases plus one 240 s case), so a
+    # slow sanitizer run fails with the case's own "hit the limit" line, not a ctest kill.
     set_tests_properties(live_server_regression PROPERTIES
         LABELS "integration"
         SKIP_RETURN_CODE 125
-        TIMEOUT 120
+        TIMEOUT 600
     )
 
     if(TARGET nats_tool)
