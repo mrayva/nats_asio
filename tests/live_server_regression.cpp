@@ -868,9 +868,16 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
     // concurrent registry load is up to 64*12, not 64.
     constexpr int max_in_flight = 64 * num_conns;
     const int total_ops = num_keys * racers_per_key;
+    // Generous: with up to 768 requests in flight, a reply can take seconds under
+    // ThreadSanitizer on a 2-CPU runner, and this test is about replies reaching the right
+    // waiter, not about latency.
+    static constexpr auto op_timeout = std::chrono::milliseconds(30000);
 
     auto in_flight = std::make_shared<std::atomic<int>>(0);
     auto cross_talk = std::make_shared<std::atomic<int>>(0);
+    // A kv_get after the lost race that failed outright (a timeout, typically, on a slow
+    // sanitizer run) - not cross-talk, which is a reply carrying another key's value.
+    auto failed_gets = std::make_shared<std::atomic<int>>(0);
     auto other_failures = std::make_shared<std::atomic<int>>(0);
     auto completed = std::make_shared<std::atomic<int>>(0);
 
@@ -886,11 +893,11 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
             auto conn = conns[r];
             asio::co_spawn(
                 ioc,
-                [conn, bucket, key, expected_value, in_flight, cross_talk, other_failures,
-                 completed]() -> asio::awaitable<void> {
+                [conn, bucket, key, expected_value, in_flight, cross_talk, failed_gets,
+                 other_failures, completed, log]() -> asio::awaitable<void> {
                     std::span<const char> vspan(expected_value.data(), expected_value.size());
                     auto rev_result2 = co_await conn->kv_create(
-                        bucket, key, vspan, std::chrono::milliseconds(5000));
+                        bucket, key, vspan, op_timeout);
                     auto& [rev, create_s] = rev_result2;
                     (void)rev;
                     if (create_s.failed()) {
@@ -901,11 +908,16 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
                             co_return;
                         }
                         auto entry_result4 = co_await conn->kv_get(
-                            bucket, key, std::chrono::milliseconds(5000));
+                            bucket, key, op_timeout);
                         auto& [entry, get_s] = entry_result4;
                         std::string got(entry.value.begin(), entry.value.end());
-                        if (get_s.failed() || got != expected_value) {
+                        if (get_s.failed()) {
+                            failed_gets->fetch_add(1, std::memory_order_relaxed);
+                            log->warn("kv_get {} after losing the create race failed: {}", key,
+                                      get_s.error());
+                        } else if (got != expected_value) {
                             cross_talk->fetch_add(1, std::memory_order_relaxed);
+                            log->error("kv_get {} returned another key's value: {}", key, got);
                         }
                     }
                     in_flight->fetch_sub(1, std::memory_order_relaxed);
@@ -945,7 +957,7 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
             [conn, bucket, key, expected_value, verify_in_flight, storage_mismatches,
              verify_completed]() -> asio::awaitable<void> {
                 auto entry_result5 = co_await conn->kv_get(
-                    bucket, key, std::chrono::milliseconds(5000));
+                    bucket, key, op_timeout);
                 auto& [entry, get_s] = entry_result5;
                 std::string got(entry.value.begin(), entry.value.end());
                 if (get_s.failed() || got != expected_value) {
@@ -963,13 +975,15 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
     }
 
     bool ok = completed->load() == total_ops && verify_completed->load() == num_keys &&
-              cross_talk->load() == 0 && other_failures->load() == 0 &&
+              cross_talk->load() == 0 && failed_gets->load() == 0 &&
+              other_failures->load() == 0 &&
               storage_mismatches->load() == 0;
     if (!ok) {
-        log->error("completed={}/{} verify_completed={}/{} cross_talk={} other_failures={} "
-                   "storage_mismatches={}",
+        log->error("completed={}/{} verify_completed={}/{} cross_talk={} failed_gets={} "
+                   "other_failures={} storage_mismatches={}",
                    completed->load(), total_ops, verify_completed->load(), num_keys,
-                   cross_talk->load(), other_failures->load(), storage_mismatches->load());
+                   cross_talk->load(), failed_gets->load(), other_failures->load(),
+                   storage_mismatches->load());
     }
 
     {
