@@ -81,7 +81,12 @@ namespace protocol {
     constexpr string_view hpub_no_reply_fmt = "HPUB {} {} {}\r\n"; // subject hdr_len total_len
     constexpr string_view sub_fmt = "SUB {} {} {}\r\n";
     constexpr string_view unsub_fmt = "UNSUB {}\r\n";
-    constexpr string_view connect_fmt = "CONNECT {}\r\n";
+    // PING straight after CONNECT, as every NATS client sends it: the server pushes INFO updates
+    // (the connect_urls of nodes that join the cluster later) only to clients it has answered a
+    // first PING. Without one, a client learnt no topology change until its own ping loop's first
+    // PING, 30 s into each connection by default - and had no node to fail over to that joined
+    // in that window.
+    constexpr string_view connect_fmt = "CONNECT {}\r\nPING\r\n";
     constexpr string_view pong = "PONG\r\n";
     constexpr string_view nats_hdr_line = "NATS/1.0\r\n";
 

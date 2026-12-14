@@ -29,6 +29,17 @@ std::string read_line(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
     return line;
 }
 
+// Reads the client's handshake: the CONNECT line, which the client always follows with a PING
+// (the server only pushes INFO updates to a client once it has answered a first PING).
+std::string read_connect(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
+                         asio::error_code& ec) {
+    auto connect = read_line(socket, buffer, ec);
+    if (ec) return connect;
+    const auto ping = read_line(socket, buffer, ec);
+    if (!ec && ping != "PING") ADD_FAILURE() << "expected PING after CONNECT, got: " << ping;
+    return connect;
+}
+
 void send_info(asio::ip::tcp::socket& socket, asio::error_code& ec) {
     static const std::string info = "INFO {\"max_payload\":1048576,\"headers\":true}\r\n";
     asio::write(socket, asio::buffer(info), ec);
@@ -70,7 +81,7 @@ TEST(connection_protocol, advertises_headers_and_formats_no_reply_publish) {
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        const auto connect = read_line(socket, buffer, ec);
+        const auto connect = read_connect(socket, buffer, ec);
         const auto publish = read_line(socket, buffer, ec);
         const auto payload = read_line(socket, buffer, ec);
         if (ec || !connect.starts_with("CONNECT "))
@@ -129,7 +140,7 @@ TEST(connection_callbacks, request_from_message_callback_is_reentrant) {
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         const auto event_sub = parse_sub(read_line(socket, buffer, ec));
         if (ec || event_sub.first != "events")
             return;
@@ -230,7 +241,7 @@ TEST(connection_callbacks, zero_copy_subscribe_receives_subject_headers_and_payl
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         const auto sub = parse_sub(read_line(socket, buffer, ec));
         if (ec || sub.first != "events")
             return;
@@ -304,7 +315,7 @@ TEST(connection_callbacks, request_from_connected_callback_is_reentrant) {
         if (ec) return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         const auto reply_sub = parse_sub(read_line(socket, buffer, ec));
         const auto request_line = read_line(socket, buffer, ec);
         (void)read_line(socket, buffer, ec); // empty request payload
@@ -384,7 +395,7 @@ TEST(connection_callbacks, request_times_out_promptly_when_no_reply_arrives) {
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         const auto reply_sub = parse_sub(read_line(socket, buffer, ec));
         const auto request_line = read_line(socket, buffer, ec);
         (void)read_line(socket, buffer, ec); // empty request payload
@@ -468,7 +479,7 @@ TEST(connection_lifecycle, restores_subscription_after_reconnect) {
                 return;
             send_info(socket, ec);
             asio::streambuf buffer;
-            (void)read_line(socket, buffer, ec); // CONNECT
+            (void)read_connect(socket, buffer, ec);
             const auto subscription = parse_sub(read_line(socket, buffer, ec));
             if (ec || subscription.first != "events")
                 return;
@@ -551,7 +562,7 @@ TEST(connection_lifecycle, reconnects_after_unanswered_pings) {
             accepted.fetch_add(1, std::memory_order_acq_rel);
             send_info(socket, ec);
             asio::streambuf buffer;
-            (void)read_line(socket, buffer, ec); // CONNECT
+            (void)read_connect(socket, buffer, ec);
             if (attempt == 0) {
                 // Never answer: read until the client gives up on this connection.
                 while (!ec)
@@ -617,7 +628,7 @@ TEST(connection_callbacks, late_reply_is_not_delivered_to_a_later_request) {
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         std::vector<std::pair<std::string, std::string>> subs; // subject, sid
         std::vector<std::string> replies;                      // reply subject per PUB
         while (!ec && replies.size() < 2) {
@@ -725,7 +736,7 @@ TEST(connection_lifecycle, connect_attempt_times_out_without_info) {
             }
             send_info(socket, ec);
             asio::streambuf buffer;
-            (void)read_line(socket, buffer, ec); // CONNECT
+            (void)read_connect(socket, buffer, ec);
             (void)read_line(socket, buffer, ec); // until the client closes
         }
     });
@@ -828,7 +839,7 @@ TEST(connection_lifecycle, circuit_breaker_does_not_outlive_a_reconnect) {
             socket.non_blocking(false);
             send_info(socket, ec);
             asio::streambuf buffer;
-            (void)read_line(socket, buffer, ec); // CONNECT
+            (void)read_connect(socket, buffer, ec);
             if (attempt == 0) {
                 // Let the publishers get going, then reset the connection mid-stream.
                 std::size_t seen = 0;
@@ -967,7 +978,7 @@ TEST(connection_lifecycle, lost_connection_reason_is_reported) {
             return;
         send_info(socket, ec);
         asio::streambuf buffer;
-        (void)read_line(socket, buffer, ec); // CONNECT
+        (void)read_connect(socket, buffer, ec);
         socket.close(ec);                    // drop it
     });
 
@@ -1050,7 +1061,7 @@ struct fake_cluster_node {
                     "INFO {\"max_payload\":1048576,\"headers\":true" + info_extra + "}\r\n";
                 asio::write(socket, asio::buffer(info), ec);
                 asio::streambuf buffer;
-                (void)read_line(socket, buffer, ec); // CONNECT
+                (void)read_connect(socket, buffer, ec);
                 if (ec)
                     return;
                 served.fetch_add(1);
