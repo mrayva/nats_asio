@@ -5453,8 +5453,13 @@ private:
                     co_await m_error_cb(*this, fmt::format(
                         "connection timeout: {} pings without response", outstanding));
                 }
-                // Trigger disconnect
-                stop_on_strand();
+                // Drop this connection and let run()'s read loop take its normal disconnect path,
+                // which reconnects. (This used to call stop_on_strand(), which also set the
+                // permanent stop flag: a connection that went stale - a hung server, a NAT entry
+                // timing out - was then never reconnected at all.)
+                asio::error_code ec;
+                m_socket.cancel(ec);
+                m_socket.close(ec);
                 break;
             }
 

@@ -503,3 +503,78 @@ TEST(connection_lifecycle, restores_subscription_after_reconnect) {
     EXPECT_EQ(connections.load(std::memory_order_acquire), 2);
     EXPECT_TRUE(restored.load(std::memory_order_acquire));
 }
+
+// A server that stops answering PING must be treated as a lost connection and reconnected to -
+// not as a reason to stop for good. The first fake server connection reads and ignores
+// everything (PINGs included); the second accepts the reconnect.
+TEST(connection_lifecycle, reconnects_after_unanswered_pings) {
+    asio::io_context server_ioc;
+    asio::ip::tcp::acceptor acceptor(server_ioc,
+                                     asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acceptor.local_endpoint().port();
+    std::atomic<int> accepted{0};
+
+    acceptor.non_blocking(true);
+    std::thread server([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            asio::error_code ec;
+            asio::ip::tcp::socket socket(server_ioc);
+            // Polled with a deadline so a client that never reconnects fails the test instead of
+            // leaving this thread blocked in accept() forever.
+            do {
+                acceptor.accept(socket, ec);
+                if (ec == asio::error::would_block)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (ec == asio::error::would_block && std::chrono::steady_clock::now() < deadline);
+            if (ec)
+                return;
+            socket.non_blocking(false);
+            accepted.fetch_add(1, std::memory_order_acq_rel);
+            send_info(socket, ec);
+            asio::streambuf buffer;
+            (void)read_line(socket, buffer, ec); // CONNECT
+            if (attempt == 0) {
+                // Never answer: read until the client gives up on this connection.
+                while (!ec)
+                    (void)read_line(socket, buffer, ec);
+            }
+            socket.close(ec);
+        }
+    });
+
+    asio::io_context client_ioc;
+    asio::steady_timer watchdog(client_ioc);
+    std::atomic<int> connections{0};
+    auto conn = create_connection(
+        client_ioc,
+        [&](iconnection& connection) -> asio::awaitable<void> {
+            if (connections.fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
+                watchdog.cancel();
+                connection.stop();
+            }
+            co_return;
+        },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    config.ping_interval_ms = 50;
+    config.max_pings_outstanding = 2;
+    config.retry_initial_delay_ms = 1;
+    config.retry_max_delay_ms = 1;
+    config.retry_jitter_factor = 0;
+    conn->start(config);
+    watchdog.expires_after(std::chrono::seconds(3));
+    watchdog.async_wait([&](const asio::error_code& ec) {
+        if (!ec)
+            conn->stop();
+    });
+    client_ioc.run();
+    server.join();
+
+    EXPECT_EQ(accepted.load(std::memory_order_acquire), 2) << "client never reconnected";
+    EXPECT_EQ(connections.load(std::memory_order_acquire), 2);
+}
