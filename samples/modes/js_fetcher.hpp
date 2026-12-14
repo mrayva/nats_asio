@@ -75,8 +75,9 @@ public:
                 continue;
             }
 
-            auto [messages, s] = co_await m_conn->js_fetch(
+            auto messages_result = co_await m_conn->js_fetch(
                 m_stream, m_consumer, m_batch_size, std::chrono::milliseconds(5000));
+            auto& [messages, s] = messages_result;
 
             if (s.failed()) {
                 m_log->error("js_fetch failed: {}", s.error());

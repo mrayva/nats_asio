@@ -250,7 +250,8 @@ private:
         for (int i = 0; i < m_msg_count && !m_ioc.stopped(); i++) {
             auto conn = get_next_connection();
             auto start = std::chrono::steady_clock::now();
-            auto [reply, status] = co_await conn->request(m_topic, payload_span, m_timeout);
+            auto reply_result = co_await conn->request(m_topic, payload_span, m_timeout);
+            auto& [reply, status] = reply_result;
             auto end = std::chrono::steady_clock::now();
 
             if (status.failed()) {

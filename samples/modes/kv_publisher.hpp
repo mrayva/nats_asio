@@ -130,7 +130,8 @@ public:
         // std::istream/getline layer on top) for every single line -
         // profiled at ~6% of total CPU by itself under load.
         for (;;) {
-            auto [line, eof, error] = co_await m_input_reader.read_line();
+            auto line_result = co_await m_input_reader.read_line();
+            auto& [line, eof, error] = line_result;
             if (error) {
                 m_log->error("stdin read error");
                 break;
@@ -211,7 +212,8 @@ private:
             asio::co_spawn(
                 shard_for(idx),
                 [this, conn, key_copy]() -> asio::awaitable<void> {
-                    auto [rev, s] = co_await conn->kv_delete(m_bucket, *key_copy, m_kv_timeout);
+                    auto rev_result = co_await conn->kv_delete(m_bucket, *key_copy, m_kv_timeout);
+                    auto& [rev, s] = rev_result;
                     if (s.failed()) {
                         m_log->error("kv_delete failed for key '{}': {}", *key_copy, s.error());
                     } else {

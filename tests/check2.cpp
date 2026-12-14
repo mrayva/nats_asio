@@ -514,7 +514,8 @@ TEST(multi_file_reader, reads_newly_discovered_files_from_beginning) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [value, path, eof, error] = co_await reader.read_line();
+            auto value_result = co_await reader.read_line();
+            auto& [value, path, eof, error] = value_result;
             (void)path;
             (void)eof;
             if (!error)
@@ -554,7 +555,8 @@ TEST(multi_file_reader, reextracts_replaced_zip_archives) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [value, path, eof, error] = co_await reader.read_line();
+            auto value_result2 = co_await reader.read_line();
+            auto& [value, path, eof, error] = value_result2;
             (void)path;
             (void)eof;
             if (!error)
@@ -591,7 +593,8 @@ TEST(multi_file_reader, clears_partial_lines_after_truncation) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [value, path, eof, error] = co_await reader.read_line();
+            auto value_result3 = co_await reader.read_line();
+            auto& [value, path, eof, error] = value_result3;
             (void)path;
             (void)eof;
             if (!error)
@@ -639,7 +642,8 @@ TEST(input_reader, follows_replacement_inode) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [value, eof, read_error] = co_await reader.read_line();
+            auto value_result4 = co_await reader.read_line();
+            auto& [value, eof, read_error] = value_result4;
             (void)eof;
             line = std::move(value);
             error = read_error;
@@ -690,7 +694,8 @@ TEST(input_reader, disables_follow_for_compressed_files) {
         ioc,
         [&]() -> asio::awaitable<void> {
             for (int i = 0; i < 2; ++i) {
-                auto [value, eof, read_error] = co_await reader.read_line();
+                auto value_result5 = co_await reader.read_line();
+                auto& [value, eof, read_error] = value_result5;
                 (void)eof;
                 lines.push_back(std::move(value));
                 error = error || read_error;
@@ -724,7 +729,8 @@ TEST(input_reader, rejects_oversized_lines) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [line, eof, read_error] = co_await reader.read_line();
+            auto line_result = co_await reader.read_line();
+            auto& [line, eof, read_error] = line_result;
             (void)line;
             (void)eof;
             error = read_error;
@@ -753,7 +759,8 @@ TEST(multi_file_reader, propagates_oversized_line_errors) {
     asio::co_spawn(
         ioc,
         [&]() -> asio::awaitable<void> {
-            auto [line, path, eof, read_error] = co_await reader.read_line();
+            auto line_result2 = co_await reader.read_line();
+            auto& [line, path, eof, read_error] = line_result2;
             (void)line;
             (void)path;
             (void)eof;

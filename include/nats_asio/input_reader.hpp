@@ -210,9 +210,10 @@ public:
                 }
             } else {
                 // Normal read (stdin or non-follow file)
-                auto [ec, bytes_read] = co_await m_stream->async_read_some(
+                auto ec_result = co_await m_stream->async_read_some(
                     asio::buffer(read_buf, sizeof(read_buf)),
                     asio::as_tuple(asio::use_awaitable));
+                auto& [ec, bytes_read] = ec_result;
 
                 if (ec) {
                     if (ec == asio::error::eof || ec == asio::error::not_found) {
@@ -366,7 +367,8 @@ private:
 
             // No new data, wait and poll again
             timer.expires_after(poll_interval());
-            auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto ec_result2 = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [ec] = ec_result2;
             if (ec) {
                 co_return std::make_tuple("", true, false);
             }

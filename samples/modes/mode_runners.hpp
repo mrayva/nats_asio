@@ -116,12 +116,13 @@ public:
         config.ack = nats_asio::js_ack_policy::explicit_;
 
         auto js_grub = m_js_grub;
-        auto [sub, s] = co_await conn->js_subscribe(
+        auto sub_result = co_await conn->js_subscribe(
             config,
             [js_grub](nats_asio::ijs_subscription& sub,
                       const nats_asio::js_message& msg) -> asio::awaitable<void> {
                 return js_grub->on_js_message(sub, msg);
             });
+        auto& [sub, s] = sub_result;
 
         if (s.failed()) {
             fail(fmt::format("js_subscribe failed: {}", s.error()));
@@ -151,12 +152,13 @@ public:
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
         auto watcher = m_watcher;
-        auto [w, s] = co_await conn->kv_watch(
+        auto w_result = co_await conn->kv_watch(
             m_kv_bucket,
             [watcher](const nats_asio::kv_entry& entry) -> asio::awaitable<void> {
                 return watcher->on_kv_entry(entry);
             },
             m_kv_key);
+        auto& [w, s] = w_result;
 
         if (s.failed()) {
             fail(fmt::format("kv_watch failed: {}", s.error()));
@@ -188,8 +190,9 @@ public:
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
         std::span<const char> value_span(m_kv_value.data(), m_kv_value.size());
-        auto [rev, s] = co_await conn->kv_create(m_kv_bucket, m_kv_key, value_span,
+        auto rev_result = co_await conn->kv_create(m_kv_bucket, m_kv_key, value_span,
                                                   std::chrono::milliseconds(m_kv_timeout_ms));
+        auto& [rev, s] = rev_result;
         if (s.failed()) {
             m_console->error("kv_create failed: {}", s.error());
             m_operation_failed.store(true, std::memory_order_release);
@@ -216,8 +219,9 @@ public:
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
         std::span<const char> value_span(m_kv_value.data(), m_kv_value.size());
-        auto [rev, s] = co_await conn->kv_update(m_kv_bucket, m_kv_key, value_span, m_kv_revision,
+        auto rev_result2 = co_await conn->kv_update(m_kv_bucket, m_kv_key, value_span, m_kv_revision,
                                                   std::chrono::milliseconds(m_kv_timeout_ms));
+        auto& [rev, s] = rev_result2;
         if (s.failed()) {
             m_console->error("kv_update failed: {}", s.error());
             m_operation_failed.store(true, std::memory_order_release);
@@ -276,8 +280,9 @@ public:
           m_kv_key(ctx.kv_key), m_kv_timeout_ms(ctx.kv_timeout_ms) {}
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
-        auto [history, s] = co_await conn->kv_history(m_kv_bucket, m_kv_key,
+        auto history_result = co_await conn->kv_history(m_kv_bucket, m_kv_key,
                                                        std::chrono::milliseconds(m_kv_timeout_ms));
+        auto& [history, s] = history_result;
         if (s.failed()) {
             m_console->error("kv_history failed: {}", s.error());
             m_operation_failed.store(true, std::memory_order_release);
@@ -316,8 +321,9 @@ public:
           m_kv_key(ctx.kv_key), m_kv_timeout_ms(ctx.kv_timeout_ms) {}
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
-        auto [rev, s] = co_await conn->kv_purge(m_kv_bucket, m_kv_key,
+        auto rev_result3 = co_await conn->kv_purge(m_kv_bucket, m_kv_key,
                                                 std::chrono::milliseconds(m_kv_timeout_ms));
+        auto& [rev, s] = rev_result3;
         if (s.failed()) {
             m_console->error("kv_purge failed: {}", s.error());
             m_operation_failed.store(true, std::memory_order_release);
@@ -342,8 +348,9 @@ public:
           m_kv_timeout_ms(ctx.kv_timeout_ms) {}
 
     asio::awaitable<void> on_connected(nats_asio::iconnection_sptr conn) override {
-        auto [rev, s] = co_await conn->kv_revert(m_kv_bucket, m_kv_key, m_kv_revision,
+        auto rev_result4 = co_await conn->kv_revert(m_kv_bucket, m_kv_key, m_kv_revision,
                                                  std::chrono::milliseconds(m_kv_timeout_ms));
+        auto& [rev, s] = rev_result4;
         if (s.failed()) {
             m_console->error("kv_revert failed: {}", s.error());
             m_operation_failed.store(true, std::memory_order_release);

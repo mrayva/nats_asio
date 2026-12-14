@@ -170,7 +170,8 @@ public:
 
             // Read lines from HTTP streaming response
             for (;;) {
-                auto [line, eof, error] = co_await m_http_reader->read_line();
+                auto line_result = co_await m_http_reader->read_line();
+                auto& [line, eof, error] = line_result;
 
                 if (error) {
                     m_log->error("HTTP read error");
@@ -214,7 +215,8 @@ public:
 
             // Read from multiple files
             for (;;) {
-                auto [line, file_path, eof, error] = co_await m_multi_file_reader->read_line();
+                auto line_result2 = co_await m_multi_file_reader->read_line();
+                auto& [line, file_path, eof, error] = line_result2;
 
                 if (error) {
                     m_log->error("Multi-file read error");
@@ -248,7 +250,8 @@ public:
 
             // Read from stdin or single file
             for (;;) {
-                auto [line, eof, error] = co_await m_input_reader.read_line();
+                auto line_result3 = co_await m_input_reader.read_line();
+                auto& [line, eof, error] = line_result3;
 
                 if (error) {
                     m_log->error("Input read error");
@@ -432,12 +435,14 @@ private:
 
             nats_asio::status s;
             if (m_headers.empty()) {
-                auto [ack, status] =
+                auto ack_result =
                     co_await conn->js_publish(subject, payload_span, m_js_timeout, false);
+                auto& [ack, status] = ack_result;
                 s = status;
             } else {
-                auto [ack, status] = co_await conn->js_publish(
+                auto ack_result2 = co_await conn->js_publish(
                     subject, payload_span, m_headers, m_js_timeout, false);
+                auto& [ack, status] = ack_result2;
                 s = status;
             }
 

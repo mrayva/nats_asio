@@ -2600,7 +2600,8 @@ public:
             timer.expires_after(std::min(
                 std::chrono::milliseconds(5),
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)));
-            auto [wait_ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto wait_ec_result = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [wait_ec] = wait_ec_result;
             if (wait_ec && wait_ec != asio::error::operation_aborted) {
                 m_draining.store(false, std::memory_order_release);
                 co_return status(wait_ec.message());
@@ -3424,8 +3425,9 @@ public:
                                  timeout]() -> asio::awaitable<void> {
                 std::span<const char> payload_span(msg.payload.data(), msg.payload.size());
 
-                auto [ack, pub_status] = co_await self->js_publish_impl(
+                auto ack_result = co_await self->js_publish_impl(
                     msg.subject, payload_span, msg.headers, timeout, true);
+                auto& [ack, pub_status] = ack_result;
 
                 {
                     std::lock_guard lock(state->mutex);
@@ -3643,7 +3645,8 @@ private:
             waiter->expires_at((std::chrono::steady_clock::time_point::max)());
             m_write_waiters.push_back(waiter);
 
-            auto [wait_ec] = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto wait_ec_result2 = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [wait_ec] = wait_ec_result2;
             if (wait_ec && wait_ec != asio::error::operation_aborted) {
                 wake_next_writer();
                 co_return status(wait_ec.message());
@@ -3661,8 +3664,9 @@ private:
 
         m_write_in_progress = true;
 
-        auto [ec, bytes] =
+        auto ec_result =
             co_await asio::async_write(m_socket, buffers, asio::as_tuple(asio::use_awaitable));
+        auto& [ec, bytes] = ec_result;
 
         m_write_in_progress = false;
         wake_next_writer();
@@ -3715,7 +3719,8 @@ private:
             auto waiter = std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
             waiter->expires_at((std::chrono::steady_clock::time_point::max)());
             m_request_router_waiters.push_back(waiter);
-            auto [wait_ec] = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto wait_ec_result3 = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [wait_ec] = wait_ec_result3;
             if (wait_ec && wait_ec != asio::error::operation_aborted) {
                 co_return status(wait_ec.message());
             }
@@ -3730,7 +3735,7 @@ private:
         std::string subject_filter = m_request_inbox_base;
         subject_filter += ".*";
 
-        auto [sub, sub_status] = co_await subscribe(
+        auto sub_result = co_await subscribe(
             subject_filter,
             [this](const message& msg) -> asio::awaitable<void> {
                 const std::string_view prefix(m_request_inbox_base);
@@ -3755,6 +3760,7 @@ private:
                 }
                 co_return;
             });
+        auto& [sub, sub_status] = sub_result;
 
         if (sub_status.failed()) {
             m_request_inbox_base.clear();
@@ -3825,7 +3831,8 @@ private:
             auto waiter = std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
             waiter->expires_at((std::chrono::steady_clock::time_point::max)());
             m_js_ack_router_waiters.push_back(waiter);
-            auto [wait_ec] = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto wait_ec_result4 = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [wait_ec] = wait_ec_result4;
             if (wait_ec && wait_ec != asio::error::operation_aborted) {
                 co_return status(wait_ec.message());
             }
@@ -3844,7 +3851,7 @@ private:
         std::string subject_filter = m_js_ack_inbox_base;
         subject_filter += ".*";
 
-        auto [sub, sub_status] = co_await subscribe(
+        auto sub_result2 = co_await subscribe(
             subject_filter,
             [this](string_view subj, optional<string_view> /*reply*/,
                    std::span<const char> data) -> asio::awaitable<void> {
@@ -3892,6 +3899,7 @@ private:
                 }
                 co_return;
             });
+        auto& [sub, sub_status] = sub_result2;
 
         if (sub_status.failed()) {
             m_js_ack_inbox_base.clear();
@@ -3973,7 +3981,8 @@ private:
 
         asio::error_code ec;
         if (!state->received.load()) {
-            auto [wait_ec] = co_await state->wake_timer->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto wait_ec_result5 = co_await state->wake_timer->async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [wait_ec] = wait_ec_result5;
             ec = wait_ec;
         }
 
@@ -4069,8 +4078,9 @@ private:
         wait_state->wake_timer =
             std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
         wait_state->wake_timer->expires_after(timeout);
-        auto [ec] = co_await wait_state->wake_timer->async_wait(
+        auto ec_result2 = co_await wait_state->wake_timer->async_wait(
             asio::as_tuple(asio::use_awaitable));
+        auto& [ec] = ec_result2;
 
         if (!wait_state->ready) {
             auto it = m_js_ack_waiters.find(token);
@@ -4142,8 +4152,9 @@ private:
             api_subject = subjects::js_consumer_create(config.stream);
         }
 
-        auto [response, req_status] = co_await request_impl(api_subject, payload, {},
+        auto response_result = co_await request_impl(api_subject, payload, {},
                                                             std::chrono::seconds(5));
+        auto& [response, req_status] = response_result;
 
         if (req_status.failed()) {
             co_return std::pair<nats_asio::js_consumer_info, status>{{}, req_status};
@@ -4199,7 +4210,8 @@ private:
         }
 
         // Create or bind to consumer
-        auto [consumer_info, create_status] = co_await create_consumer(config, deliver_subject);
+        auto consumer_info_result = co_await create_consumer(config, deliver_subject);
+        auto& [consumer_info, create_status] = consumer_info_result;
         if (create_status.failed()) {
             co_return std::pair<ijs_subscription_sptr, status>{nullptr, create_status};
         }
@@ -4236,7 +4248,7 @@ private:
                 co_await cb(*js_sub, js_msg);
             };
 
-        auto [underlying_sub, sub_status] = co_await subscribe(
+        auto underlying_sub_result = co_await subscribe(
             deliver_subject,
             std::move(headers_callback),
             subscribe_options{
@@ -4244,6 +4256,7 @@ private:
                     ? optional<string_view>(*config.deliver_group)
                     : std::nullopt
             });
+        auto& [underlying_sub, sub_status] = underlying_sub_result;
 
         if (sub_status.failed()) {
             co_return std::pair<ijs_subscription_sptr, status>{nullptr, sub_status};
@@ -4273,7 +4286,8 @@ private:
             deliver_subject = generate_inbox();
         }
 
-        auto [consumer_info, create_status] = co_await create_consumer(config, deliver_subject);
+        auto consumer_info_result2 = co_await create_consumer(config, deliver_subject);
+        auto& [consumer_info, create_status] = consumer_info_result2;
         if (create_status.failed()) {
             co_return std::pair<ijs_subscription_sptr, status>{nullptr, create_status};
         }
@@ -4305,7 +4319,7 @@ private:
                 co_await cb(*js_sub, js_msg);
             };
 
-        auto [underlying_sub, sub_status] = co_await subscribe(
+        auto underlying_sub_result2 = co_await subscribe(
             deliver_subject,
             std::move(zero_copy_callback),
             subscribe_options{
@@ -4313,6 +4327,7 @@ private:
                     ? optional<string_view>(*config.deliver_group)
                     : std::nullopt
             });
+        auto& [underlying_sub, sub_status] = underlying_sub_result2;
 
         if (sub_status.failed()) {
             co_return std::pair<ijs_subscription_sptr, status>{nullptr, sub_status};
@@ -4386,7 +4401,8 @@ private:
                 co_return;
             };
 
-        auto [sub, sub_status] = co_await subscribe(inbox, std::move(headers_callback));
+        auto sub_result3 = co_await subscribe(inbox, std::move(headers_callback));
+        auto& [sub, sub_status] = sub_result3;
 
         if (sub_status.failed()) {
             return_inbox(std::move(inbox));
@@ -4438,7 +4454,8 @@ private:
         }
 
         auto api_subject = subjects::js_consumer_info(stream, consumer);
-        auto [response, req_status] = co_await request_impl(api_subject, {}, {}, std::chrono::seconds(5));
+        auto response_result2 = co_await request_impl(api_subject, {}, {}, std::chrono::seconds(5));
+        auto& [response, req_status] = response_result2;
 
         if (req_status.failed()) {
             co_return std::pair<nats_asio::js_consumer_info, status>{{}, req_status};
@@ -4481,7 +4498,8 @@ private:
         }
 
         auto api_subject = subjects::js_consumer_delete(stream, consumer);
-        auto [response, req_status] = co_await request_impl(api_subject, {}, {}, std::chrono::seconds(5));
+        auto response_result3 = co_await request_impl(api_subject, {}, {}, std::chrono::seconds(5));
+        auto& [response, req_status] = response_result3;
 
         if (req_status.failed()) {
             co_return req_status;
@@ -4528,7 +4546,8 @@ private:
         std::string subject = m_kv_cache.kv_subject(bucket, key);
 
         // Use JetStream publish to get acknowledgment with sequence number
-        auto [ack, pub_status] = co_await js_publish_impl(subject, value, {}, timeout, true);
+        auto ack_result2 = co_await js_publish_impl(subject, value, {}, timeout, true);
+        auto& [ack, pub_status] = ack_result2;
 
         if (pub_status.failed()) {
             co_return std::pair<uint64_t, status>{0, pub_status};
@@ -4567,7 +4586,8 @@ private:
         auto payload_str = req.dump();
         std::span<const char> payload(payload_str.data(), payload_str.size());
 
-        auto [response, req_status] = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+        auto response_result4 = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+        auto& [response, req_status] = response_result4;
 
         if (req_status.failed()) {
             co_return std::pair<kv_entry, status>{{}, req_status};
@@ -4650,7 +4670,8 @@ private:
         headers_t headers = {{"KV-Operation", "DEL"}};
         std::span<const char> empty_payload;
 
-        auto [ack, pub_status] = co_await js_publish_impl(subject, empty_payload, headers, timeout, true);
+        auto ack_result3 = co_await js_publish_impl(subject, empty_payload, headers, timeout, true);
+        auto& [ack, pub_status] = ack_result3;
 
         if (pub_status.failed()) {
             co_return std::pair<uint64_t, status>{0, pub_status};
@@ -4687,7 +4708,8 @@ private:
         };
         std::span<const char> empty_payload;
 
-        auto [ack, pub_status] = co_await js_publish_impl(subject, empty_payload, headers, timeout, true);
+        auto ack_result4 = co_await js_publish_impl(subject, empty_payload, headers, timeout, true);
+        auto& [ack, pub_status] = ack_result4;
 
         if (pub_status.failed()) {
             co_return std::pair<uint64_t, status>{0, pub_status};
@@ -4719,7 +4741,8 @@ private:
         // Use Nats-Expected-Last-Subject-Sequence: 0 to ensure key doesn't exist
         headers_t headers = {{"Nats-Expected-Last-Subject-Sequence", "0"}};
 
-        auto [ack, pub_status] = co_await js_publish_impl(subject, value, headers, timeout, true);
+        auto ack_result5 = co_await js_publish_impl(subject, value, headers, timeout, true);
+        auto& [ack, pub_status] = ack_result5;
 
         if (pub_status.failed()) {
             // Check if it's a sequence mismatch error (key already exists)
@@ -4759,7 +4782,8 @@ private:
         // Use Nats-Expected-Last-Subject-Sequence to ensure revision matches
         headers_t headers = {{"Nats-Expected-Last-Subject-Sequence", std::to_string(revision)}};
 
-        auto [ack, pub_status] = co_await js_publish_impl(subject, value, headers, timeout, true);
+        auto ack_result6 = co_await js_publish_impl(subject, value, headers, timeout, true);
+        auto& [ack, pub_status] = ack_result6;
 
         if (pub_status.failed()) {
             // Check if it's a sequence mismatch error
@@ -4808,7 +4832,8 @@ private:
             auto payload_str = req.dump();
             std::span<const char> payload(payload_str.data(), payload_str.size());
 
-            auto [response, req_status] = co_await request_impl(prefixes.stream_info, payload, {}, timeout);
+            auto response_result5 = co_await request_impl(prefixes.stream_info, payload, {}, timeout);
+            auto& [response, req_status] = response_result5;
 
             if (req_status.failed()) {
                 co_return std::pair<std::vector<std::string>, status>{{}, req_status};
@@ -4897,7 +4922,8 @@ private:
             auto payload_str = req.dump();
             std::span<const char> payload(payload_str.data(), payload_str.size());
 
-            auto [response, req_status] = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+            auto response_result6 = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+            auto& [response, req_status] = response_result6;
 
             if (req_status.failed()) {
                 // Check if it's "no message found" - that means we've reached the end
@@ -5001,7 +5027,8 @@ private:
         auto payload_str = req.dump();
         std::span<const char> payload(payload_str.data(), payload_str.size());
 
-        auto [response, req_status] = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+        auto response_result7 = co_await request_impl(prefixes.direct_get, payload, {}, timeout);
+        auto& [response, req_status] = response_result7;
 
         if (req_status.failed()) {
             co_return std::pair<uint64_t, status>{0, status(fmt::format("failed to get revision {}: {}", revision, req_status.error()))};
@@ -5042,7 +5069,8 @@ private:
         const std::string& subject = expected_subject;
         std::span<const char> value_span(response.payload.data(), response.payload.size());
 
-        auto [ack, pub_status] = co_await js_publish_impl(subject, value_span, {}, timeout, true);
+        auto ack_result7 = co_await js_publish_impl(subject, value_span, {}, timeout, true);
+        auto& [ack, pub_status] = ack_result7;
 
         if (pub_status.failed()) {
             co_return std::pair<uint64_t, status>{0, pub_status};
@@ -5100,7 +5128,8 @@ private:
         config.replay = js_replay_policy::instant;
 
         // Create the consumer
-        auto [consumer_info, create_status] = co_await create_consumer(config, deliver_subject);
+        auto consumer_info_result3 = co_await create_consumer(config, deliver_subject);
+        auto& [consumer_info, create_status] = consumer_info_result3;
         if (create_status.failed()) {
             co_return std::pair<ikv_watcher_sptr, status>{nullptr, create_status};
         }
@@ -5114,10 +5143,11 @@ private:
                 co_await cb(entry);
             };
 
-        auto [underlying_sub, sub_status] = co_await subscribe(
+        auto underlying_sub_result3 = co_await subscribe(
             deliver_subject,
             std::move(headers_callback),
             subscribe_options{});
+        auto& [underlying_sub, sub_status] = underlying_sub_result3;
 
         if (sub_status.failed()) {
             co_return std::pair<ikv_watcher_sptr, status>{nullptr, sub_status};
@@ -5623,8 +5653,9 @@ private:
                     }
 
                     m_reconnect_timer.expires_after(std::chrono::milliseconds(actual_delay));
-                    auto [wait_ec] = co_await m_reconnect_timer.async_wait(
+                    auto wait_ec_result6 = co_await m_reconnect_timer.async_wait(
                         asio::as_tuple(asio::use_awaitable));
+                    auto& [wait_ec] = wait_ec_result6;
                     if (m_stop_flag || wait_ec == asio::error::operation_aborted) {
                         co_return;
                     }
@@ -5811,7 +5842,8 @@ private:
 
             // Wait for flush interval or until threshold exceeded
             m_flush_timer.expires_after(interval);
-            auto [ec] = co_await m_flush_timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto ec_result3 = co_await m_flush_timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [ec] = ec_result3;
 
             if (ec || !m_is_connected || m_stop_flag) {
                 break;
@@ -5912,7 +5944,8 @@ private:
 
             // Wait for ping interval
             m_ping_timer.expires_after(std::chrono::milliseconds(m_ping_interval_ms));
-            auto [ec] = co_await m_ping_timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto ec_result4 = co_await m_ping_timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [ec] = ec_result4;
 
             if (ec || !m_is_connected || m_stop_flag || m_draining.load(std::memory_order_acquire)) {
                 break;

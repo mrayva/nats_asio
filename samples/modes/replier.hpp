@@ -70,7 +70,7 @@ public:
             sub_opts.queue_group = m_queue_group;
         }
 
-        auto [sub, status] = co_await m_conn->subscribe(
+        auto sub_result = co_await m_conn->subscribe(
             m_topic,
             [this](nats_asio::string_view subject, nats_asio::optional<nats_asio::string_view> reply_to,
                    std::span<const char> payload) -> asio::awaitable<void> {
@@ -83,6 +83,7 @@ public:
                 co_await handle_message(msg);
             },
             sub_opts);
+        auto& [sub, status] = sub_result;
 
         if (status.failed()) {
             m_log->error("subscribe failed: {}", status.error());

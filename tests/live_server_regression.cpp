@@ -96,8 +96,9 @@ asio::awaitable<bool> nak_with_delay_survives_the_wait_for_redelivery(
             "{\"name\":\"" + stream + "\",\"subjects\":[\"" + subject +
             "\"],\"retention\":\"limits\",\"storage\":\"file\",\"num_replicas\":1}";
         std::span<const char> payload(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
+        auto resp_result = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
                                                 std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create stream: {}", s.error());
@@ -113,8 +114,9 @@ asio::awaitable<bool> nak_with_delay_survives_the_wait_for_redelivery(
 
     std::string payload_str = "hello-nak-regression";
     std::span<const char> payload(payload_str.data(), payload_str.size());
-    auto [ack, pub_status] =
+    auto ack_result =
         co_await conn->js_publish(subject, payload, std::chrono::milliseconds(5000), true);
+    auto& [ack, pub_status] = ack_result;
     if (pub_status.failed()) {
         log->error("js_publish failed: {}", pub_status.error());
         conn->stop();
@@ -128,7 +130,7 @@ asio::awaitable<bool> nak_with_delay_survives_the_wait_for_redelivery(
     config.max_deliver = 5;
     config.ack_wait = std::chrono::seconds(30);
 
-    auto [sub, sub_status] = co_await conn->js_subscribe(
+    auto sub_result = co_await conn->js_subscribe(
         config,
         [&ok, done, delivery_count, delay_start, log](
             nats_asio::ijs_subscription& s,
@@ -167,6 +169,7 @@ asio::awaitable<bool> nak_with_delay_survives_the_wait_for_redelivery(
             }
             co_return;
         });
+    auto& [sub, sub_status] = sub_result;
 
     if (sub_status.failed()) {
         log->error("js_subscribe failed: {}", sub_status.error());
@@ -186,8 +189,9 @@ asio::awaitable<bool> nak_with_delay_survives_the_wait_for_redelivery(
     // Best-effort cleanup; don't fail the test over it.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result2 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result2;
         (void)resp;
         (void)s;
     }
@@ -221,8 +225,9 @@ asio::awaitable<bool> js_message_metadata_is_populated_from_ack_subject(
             "{\"name\":\"" + stream + "\",\"subjects\":[\"" + subject +
             "\"],\"retention\":\"limits\",\"storage\":\"file\",\"num_replicas\":1}";
         std::span<const char> payload(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
+        auto resp_result3 = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
                                                 std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result3;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create stream: {}", s.error());
@@ -233,8 +238,9 @@ asio::awaitable<bool> js_message_metadata_is_populated_from_ack_subject(
 
     std::string payload_str = "hello-metadata-regression";
     std::span<const char> payload(payload_str.data(), payload_str.size());
-    auto [ack, pub_status] =
+    auto ack_result2 =
         co_await conn->js_publish(subject, payload, std::chrono::milliseconds(5000), true);
+    auto& [ack, pub_status] = ack_result2;
     if (pub_status.failed()) {
         log->error("js_publish failed: {}", pub_status.error());
         conn->stop();
@@ -251,7 +257,7 @@ asio::awaitable<bool> js_message_metadata_is_populated_from_ack_subject(
     auto ok = std::make_shared<bool>(false);
     auto done = std::make_shared<bool>(false);
 
-    auto [sub, sub_status] = co_await conn->js_subscribe(
+    auto sub_result2 = co_await conn->js_subscribe(
         config,
         [ok, done, stream, log](nats_asio::ijs_subscription& s,
                                 const nats_asio::js_message& msg) -> asio::awaitable<void> {
@@ -306,6 +312,7 @@ asio::awaitable<bool> js_message_metadata_is_populated_from_ack_subject(
             }
             co_return;
         });
+    auto& [sub, sub_status] = sub_result2;
 
     if (sub_status.failed()) {
         log->error("js_subscribe failed: {}", sub_status.error());
@@ -325,8 +332,9 @@ asio::awaitable<bool> js_message_metadata_is_populated_from_ack_subject(
     // Best-effort cleanup; don't fail the test over it.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result4 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result4;
         (void)resp;
         (void)s;
     }
@@ -373,8 +381,9 @@ asio::awaitable<bool> js_zero_copy_subscribe_delivers_correct_payload_and_metada
             "{\"name\":\"" + stream + "\",\"subjects\":[\"" + subject +
             "\"],\"retention\":\"limits\",\"storage\":\"file\",\"num_replicas\":1}";
         std::span<const char> create_span(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.CREATE." + stream, create_span,
+        auto resp_result5 = co_await conn->request("$JS.API.STREAM.CREATE." + stream, create_span,
                                                 std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result5;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create stream: {}", s.error());
@@ -384,8 +393,9 @@ asio::awaitable<bool> js_zero_copy_subscribe_delivers_correct_payload_and_metada
     }
 
     std::span<const char> payload(payload_str.data(), payload_str.size());
-    auto [ack, pub_status] =
+    auto ack_result3 =
         co_await conn->js_publish(subject, payload, std::chrono::milliseconds(5000), true);
+    auto& [ack, pub_status] = ack_result3;
     if (pub_status.failed()) {
         log->error("js_publish failed: {}", pub_status.error());
         conn->stop();
@@ -402,7 +412,7 @@ asio::awaitable<bool> js_zero_copy_subscribe_delivers_correct_payload_and_metada
     auto ok = std::make_shared<bool>(false);
     auto done = std::make_shared<bool>(false);
 
-    auto [sub, sub_status] = co_await conn->js_subscribe(
+    auto sub_result3 = co_await conn->js_subscribe(
         config,
         [ok, done, stream, subject, payload_str, log](
             nats_asio::ijs_subscription& s,
@@ -455,6 +465,7 @@ asio::awaitable<bool> js_zero_copy_subscribe_delivers_correct_payload_and_metada
             }
             co_return;
         });
+    auto& [sub, sub_status] = sub_result3;
 
     if (sub_status.failed()) {
         log->error("js_subscribe failed: {}", sub_status.error());
@@ -473,8 +484,9 @@ asio::awaitable<bool> js_zero_copy_subscribe_delivers_correct_payload_and_metada
 
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result6 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result6;
         (void)resp;
         (void)s;
     }
@@ -515,8 +527,9 @@ asio::awaitable<bool> kv_get_returns_latest_value_and_reports_missing_keys(
             "\"storage\":\"file\",\"num_replicas\":1,\"allow_direct\":true,"
             "\"allow_rollup_hdrs\":true}";
         std::span<const char> payload(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
+        auto resp_result7 = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
                                                 std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result7;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create KV bucket stream: {}", s.error());
@@ -531,7 +544,8 @@ asio::awaitable<bool> kv_get_returns_latest_value_and_reports_missing_keys(
     // other error and not a garbage/default-constructed entry mistaken for
     // success.
     {
-        auto [entry, s] = co_await conn->kv_get(bucket, "never_put", std::chrono::milliseconds(5000));
+        auto entry_result = co_await conn->kv_get(bucket, "never_put", std::chrono::milliseconds(5000));
+        auto& [entry, s] = entry_result;
         (void)entry;
         if (s.code() != nats_asio::error_code::key_not_found) {
             log->error("expected key_not_found for a never-put key, got: {}", s.error());
@@ -545,7 +559,8 @@ asio::awaitable<bool> kv_get_returns_latest_value_and_reports_missing_keys(
     {
         std::string v1 = "first-value";
         std::span<const char> v1_span(v1.data(), v1.size());
-        auto [rev1, s1] = co_await conn->kv_put(bucket, "mykey", v1_span, std::chrono::milliseconds(5000));
+        auto rev1_result = co_await conn->kv_put(bucket, "mykey", v1_span, std::chrono::milliseconds(5000));
+        auto& [rev1, s1] = rev1_result;
         if (s1.failed()) {
             log->error("kv_put (first) failed: {}", s1.error());
             ok = false;
@@ -553,13 +568,15 @@ asio::awaitable<bool> kv_get_returns_latest_value_and_reports_missing_keys(
 
         std::string v2 = "second-value";
         std::span<const char> v2_span(v2.data(), v2.size());
-        auto [rev2, s2] = co_await conn->kv_put(bucket, "mykey", v2_span, std::chrono::milliseconds(5000));
+        auto rev2_result = co_await conn->kv_put(bucket, "mykey", v2_span, std::chrono::milliseconds(5000));
+        auto& [rev2, s2] = rev2_result;
         if (s2.failed()) {
             log->error("kv_put (second) failed: {}", s2.error());
             ok = false;
         }
 
-        auto [entry, s3] = co_await conn->kv_get(bucket, "mykey", std::chrono::milliseconds(5000));
+        auto entry_result2 = co_await conn->kv_get(bucket, "mykey", std::chrono::milliseconds(5000));
+        auto& [entry, s3] = entry_result2;
         if (s3.failed()) {
             log->error("kv_get failed: {}", s3.error());
             ok = false;
@@ -583,8 +600,9 @@ asio::awaitable<bool> kv_get_returns_latest_value_and_reports_missing_keys(
     // Best-effort cleanup; don't fail the test over it.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result8 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result8;
         (void)resp;
         (void)s;
     }
@@ -628,7 +646,7 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
     // Echo responder for the request() stress, on the same connection. Captures the connection
     // by raw pointer: a shared_ptr stored in the connection's own subscription would keep the
     // connection alive forever (a reference cycle - LeakSanitizer reports the whole connection).
-    auto [sub, sub_status] = co_await conn->subscribe(
+    auto sub_result4 = co_await conn->subscribe(
         subject,
         [c = conn.get()](nats_asio::string_view /*s*/,
                          nats_asio::optional<nats_asio::string_view> reply_to,
@@ -638,6 +656,7 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
             }
             co_return;
         });
+    auto& [sub, sub_status] = sub_result4;
     if (sub_status.failed()) {
         log->error("subscribe failed: {}", sub_status.error());
         conn->stop();
@@ -651,8 +670,9 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
             "\"storage\":\"file\",\"num_replicas\":1,\"allow_direct\":true,"
             "\"allow_rollup_hdrs\":true}";
         std::span<const char> payload(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
+        auto resp_result9 = co_await conn->request("$JS.API.STREAM.CREATE." + stream, payload,
                                                 std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result9;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create KV bucket stream: {}", s.error());
@@ -691,8 +711,9 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
                     for (int i = 0; i < ops_per_thread; ++i) {
                         std::string payload = fmt::format("t{}-i{}", t, i);
                         std::span<const char> pspan(payload.data(), payload.size());
-                        auto [resp, s] = co_await conn->request(
+                        auto resp_result10 = co_await conn->request(
                             subject, pspan, std::chrono::milliseconds(3000));
+                        auto& [resp, s] = resp_result10;
                         if (s.ok() &&
                             std::string(resp.payload.begin(), resp.payload.end()) == payload) {
                             req_success->fetch_add(1, std::memory_order_relaxed);
@@ -707,14 +728,16 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
                         // timeouts elsewhere in this file, giving some margin
                         // for the very first op racing the freshly-created
                         // stream and all 4 threads' startup burst.
-                        auto [rev, put_s] = co_await conn->kv_put(
+                        auto rev_result = co_await conn->kv_put(
                             bucket, key, vspan, std::chrono::milliseconds(5000));
+                        auto& [rev, put_s] = rev_result;
                         if (put_s.failed()) {
                             kv_failure->fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
-                        auto [entry, get_s] = co_await conn->kv_get(
+                        auto entry_result3 = co_await conn->kv_get(
                             bucket, key, std::chrono::milliseconds(5000));
+                        auto& [entry, get_s] = entry_result3;
                         std::string got(entry.value.begin(), entry.value.end());
                         if (get_s.ok() && got == value && entry.revision == rev) {
                             kv_success->fetch_add(1, std::memory_order_relaxed);
@@ -760,8 +783,9 @@ asio::awaitable<bool> concurrent_request_and_kv_ops_from_multiple_threads_are_sa
     // Best-effort cleanup; don't fail the test over it.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result11 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result11;
         (void)resp;
         (void)s;
     }
@@ -821,8 +845,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
             "\"storage\":\"file\",\"num_replicas\":1,\"allow_direct\":true,"
             "\"allow_rollup_hdrs\":true}";
         std::span<const char> payload(create_payload.data(), create_payload.size());
-        auto [resp, s] = co_await conns[0]->request("$JS.API.STREAM.CREATE." + stream, payload,
+        auto resp_result12 = co_await conns[0]->request("$JS.API.STREAM.CREATE." + stream, payload,
                                                      std::chrono::milliseconds(5000));
+        auto& [resp, s] = resp_result12;
         (void)resp;
         if (s.failed()) {
             log->error("failed to create KV bucket stream: {}", s.error());
@@ -864,8 +889,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
                 [conn, bucket, key, expected_value, in_flight, cross_talk, other_failures,
                  completed]() -> asio::awaitable<void> {
                     std::span<const char> vspan(expected_value.data(), expected_value.size());
-                    auto [rev, create_s] = co_await conn->kv_create(
+                    auto rev_result2 = co_await conn->kv_create(
                         bucket, key, vspan, std::chrono::milliseconds(5000));
+                    auto& [rev, create_s] = rev_result2;
                     (void)rev;
                     if (create_s.failed()) {
                         if (create_s.code() != nats_asio::error_code::already_exists) {
@@ -874,8 +900,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
                             completed->fetch_add(1, std::memory_order_relaxed);
                             co_return;
                         }
-                        auto [entry, get_s] = co_await conn->kv_get(
+                        auto entry_result4 = co_await conn->kv_get(
                             bucket, key, std::chrono::milliseconds(5000));
+                        auto& [entry, get_s] = entry_result4;
                         std::string got(entry.value.begin(), entry.value.end());
                         if (get_s.failed() || got != expected_value) {
                             cross_talk->fetch_add(1, std::memory_order_relaxed);
@@ -917,8 +944,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
             ioc,
             [conn, bucket, key, expected_value, verify_in_flight, storage_mismatches,
              verify_completed]() -> asio::awaitable<void> {
-                auto [entry, get_s] = co_await conn->kv_get(
+                auto entry_result5 = co_await conn->kv_get(
                     bucket, key, std::chrono::milliseconds(5000));
+                auto& [entry, get_s] = entry_result5;
                 std::string got(entry.value.begin(), entry.value.end());
                 if (get_s.failed() || got != expected_value) {
                     storage_mismatches->fetch_add(1, std::memory_order_relaxed);
@@ -946,8 +974,9 @@ asio::awaitable<bool> concurrent_kv_create_at_scale_never_cross_talks(
 
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conns[0]->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result13 = co_await conns[0]->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                      std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result13;
         (void)resp;
         (void)s;
     }
@@ -962,8 +991,9 @@ namespace {
 asio::awaitable<std::optional<std::vector<std::string>>> fetch_stream_subjects(
     nats_asio::iconnection_sptr conn, const std::string& stream) {
     std::span<const char> empty;
-    auto [resp, s] = co_await conn->request("$JS.API.STREAM.INFO." + stream, empty,
+    auto resp_result14 = co_await conn->request("$JS.API.STREAM.INFO." + stream, empty,
                                             std::chrono::milliseconds(5000));
+    auto& [resp, s] = resp_result14;
     if (s.failed() || resp.payload.empty()) {
         co_return std::nullopt;
     }
@@ -1012,8 +1042,9 @@ asio::awaitable<bool> ensure_stream_for_subject_creates_updates_and_leaves_exist
     // Fresh start: delete any leftover stream from a previous interrupted run.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result15 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result15;
         (void)resp;
         (void)s;
     }
@@ -1075,8 +1106,9 @@ asio::awaitable<bool> ensure_stream_for_subject_creates_updates_and_leaves_exist
     // Best-effort cleanup; don't fail the test over it.
     {
         std::span<const char> empty;
-        auto [resp, s] = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
+        auto resp_result16 = co_await conn->request("$JS.API.STREAM.DELETE." + stream, empty,
                                                 std::chrono::milliseconds(3000));
+        auto& [resp, s] = resp_result16;
         (void)resp;
         (void)s;
     }
@@ -1116,10 +1148,11 @@ asio::awaitable<bool> kv_keys_returns_every_key_past_one_server_page(
     };
     (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
     {
-        auto [resp, s] = co_await api("$JS.API.STREAM.CREATE." + stream,
+        auto resp_result17 = co_await api("$JS.API.STREAM.CREATE." + stream,
             "{\"name\":\"" + stream + "\",\"subjects\":[\"$KV." + bucket + ".>\"],"
             "\"retention\":\"limits\",\"max_msgs_per_subject\":1,\"discard\":\"new\","
             "\"storage\":\"memory\",\"num_replicas\":1,\"allow_direct\":true}");
+        auto& [resp, s] = resp_result17;
         std::string body(resp.payload.begin(), resp.payload.end());
         if (s.failed() || body.find("\"error\"") != std::string::npos) {
             log->error("failed to create bucket stream: {} {}", s.error(), body);
@@ -1144,7 +1177,8 @@ asio::awaitable<bool> kv_keys_returns_every_key_past_one_server_page(
     // Wait until the stream holds every key.
     uint64_t stored = 0;
     for (int i = 0; i < 200 && stored < kKeys; ++i) {
-        auto [resp, s] = co_await api("$JS.API.STREAM.INFO." + stream, "{}");
+        auto resp_result18 = co_await api("$JS.API.STREAM.INFO." + stream, "{}");
+        auto& [resp, s] = resp_result18;
         if (s.ok()) {
             auto j = nlohmann::json::parse(std::string(resp.payload.begin(), resp.payload.end()),
                                            nullptr, false);
@@ -1161,7 +1195,8 @@ asio::awaitable<bool> kv_keys_returns_every_key_past_one_server_page(
         log->error("stream stored {} of {} keys", stored, kKeys);
         ok = false;
     } else {
-        auto [keys, s] = co_await conn->kv_keys(bucket, std::chrono::milliseconds(10000));
+        auto keys_result = co_await conn->kv_keys(bucket, std::chrono::milliseconds(10000));
+        auto& [keys, s] = keys_result;
         std::sort(keys.begin(), keys.end());
         const auto unique = static_cast<std::size_t>(
             std::unique(keys.begin(), keys.end()) - keys.begin());
@@ -1202,8 +1237,9 @@ asio::awaitable<bool> requests_nobody_serves_fail_fast_with_no_responders(
     std::span<const char> payload(body.data(), body.size());
 
     auto start = std::chrono::steady_clock::now();
-    auto [resp, s] = co_await conn->request("regression.nobody_listens.request", payload,
+    auto resp_result19 = co_await conn->request("regression.nobody_listens.request", payload,
                                             std::chrono::milliseconds(5000));
+    auto& [resp, s] = resp_result19;
     auto elapsed = std::chrono::steady_clock::now() - start;
     (void)resp;
     if (s.code() != nats_asio::error_code::no_responders || elapsed > std::chrono::seconds(1)) {
@@ -1213,8 +1249,9 @@ asio::awaitable<bool> requests_nobody_serves_fail_fast_with_no_responders(
     }
 
     start = std::chrono::steady_clock::now();
-    auto [ack, ps] = co_await conn->js_publish("regression.nobody_listens.js", payload,
+    auto ack_result4 = co_await conn->js_publish("regression.nobody_listens.js", payload,
                                                std::chrono::milliseconds(5000), true);
+    auto& [ack, ps] = ack_result4;
     elapsed = std::chrono::steady_clock::now() - start;
     (void)ack;
     if (ps.code() != nats_asio::error_code::no_responders || elapsed > std::chrono::seconds(1)) {
@@ -1256,9 +1293,10 @@ asio::awaitable<bool> push_consumer_handles_heartbeats_and_flow_control(
     };
     (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
     {
-        auto [resp, s] = co_await api("$JS.API.STREAM.CREATE." + stream,
+        auto resp_result20 = co_await api("$JS.API.STREAM.CREATE." + stream,
             "{\"name\":\"" + stream + "\",\"subjects\":[\"" + subject + "\"],"
             "\"retention\":\"limits\",\"storage\":\"memory\",\"num_replicas\":1}");
+        auto& [resp, s] = resp_result20;
         std::string body(resp.payload.begin(), resp.payload.end());
         if (s.failed() || body.find("\"error\"") != std::string::npos) {
             log->error("failed to create stream: {} {}", s.error(), body);
@@ -1287,7 +1325,7 @@ asio::awaitable<bool> push_consumer_handles_heartbeats_and_flow_control(
     config.ack = nats_asio::js_ack_policy::none;
     config.flow_control = true;
     config.idle_heartbeat = std::chrono::milliseconds(100);
-    auto [sub, sub_status] = co_await conn->js_subscribe(
+    auto sub_result5 = co_await conn->js_subscribe(
         config,
         [received, bogus, &value](nats_asio::ijs_subscription&,
                                   const nats_asio::js_message& msg) -> asio::awaitable<void> {
@@ -1298,6 +1336,7 @@ asio::awaitable<bool> push_consumer_handles_heartbeats_and_flow_control(
             }
             co_return;
         });
+    auto& [sub, sub_status] = sub_result5;
     if (sub_status.failed()) {
         log->error("js_subscribe failed: {}", sub_status.error());
         conn->stop();

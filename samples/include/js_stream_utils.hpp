@@ -54,8 +54,9 @@ inline asio::awaitable<bool> ensure_stream_for_subject(
     // Sending {"name": ...} triggers: json: unknown field "name".
     constexpr std::span<const char> info_span{};
 
-    auto [info_reply, info_status] = co_await conn->request(
+    auto info_reply_result = co_await conn->request(
         info_subject, info_span, timeout);
+    auto& [info_reply, info_status] = info_reply_result;
 
     bool stream_exists = false;
     nlohmann::json stream_config;
@@ -129,8 +130,9 @@ inline asio::awaitable<bool> ensure_stream_for_subject(
     std::string create_payload = stream_config.dump();
     std::span<const char> create_span(create_payload.data(), create_payload.size());
 
-    auto [create_reply, create_status] = co_await conn->request(
+    auto create_reply_result = co_await conn->request(
         create_subject, create_span, timeout);
+    auto& [create_reply, create_status] = create_reply_result;
 
     if (create_status.failed()) {
         log->error("Failed to {} stream '{}': {}",

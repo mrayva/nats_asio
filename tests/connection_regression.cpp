@@ -163,12 +163,13 @@ TEST(connection_callbacks, request_from_message_callback_is_reentrant) {
     auto conn = create_connection(
         client_ioc,
         [&](iconnection& connection) -> asio::awaitable<void> {
-            auto [subscription, status] = co_await connection.subscribe(
+            auto subscription_result = co_await connection.subscribe(
                 "events",
                 [&](string_view, optional<string_view>,
                     std::span<const char>) -> asio::awaitable<void> {
-                    auto [response, request_status] =
+                    auto response_result =
                         co_await connection.request("service", {}, std::chrono::seconds(1));
+                    auto& [response, request_status] = response_result;
                     const bool header_ok = std::any_of(
                         response.headers.begin(), response.headers.end(), [](const auto& header) {
                             return header.first == "X-Test" && header.second == "yes";
@@ -180,6 +181,7 @@ TEST(connection_callbacks, request_from_message_callback_is_reentrant) {
                     watchdog.cancel();
                     connection.stop();
                 });
+            auto& [subscription, status] = subscription_result;
             if (status.failed())
                 connection.stop();
             (void)subscription;
@@ -248,7 +250,7 @@ TEST(connection_callbacks, zero_copy_subscribe_receives_subject_headers_and_payl
     auto conn = create_connection(
         client_ioc,
         [&](iconnection& connection) -> asio::awaitable<void> {
-            auto [subscription, status] = co_await connection.subscribe(
+            auto subscription_result2 = co_await connection.subscribe(
                 "events",
                 [&](const message_view& msg) -> asio::awaitable<void> {
                     const bool header_ok = std::any_of(
@@ -264,6 +266,7 @@ TEST(connection_callbacks, zero_copy_subscribe_receives_subject_headers_and_payl
                     connection.stop();
                     co_return;
                 });
+            auto& [subscription, status] = subscription_result2;
             if (status.failed())
                 connection.stop();
             (void)subscription;
@@ -326,8 +329,9 @@ TEST(connection_callbacks, request_from_connected_callback_is_reentrant) {
     auto conn = create_connection(
         client_ioc,
         [&](iconnection& connection) -> asio::awaitable<void> {
-            auto [response, status] =
+            auto response_result =
                 co_await connection.request("startup", {}, std::chrono::seconds(1));
+            auto& [response, status] = response_result;
             request_ok.store(
                 status.ok() &&
                     std::string(response.payload.begin(), response.payload.end()) == "ok",
@@ -412,7 +416,8 @@ TEST(connection_callbacks, request_times_out_promptly_when_no_reply_arrives) {
         client_ioc,
         [&](iconnection& connection) -> asio::awaitable<void> {
             auto start = std::chrono::steady_clock::now();
-            auto [response, status] = co_await connection.request("no_replier", {}, request_timeout);
+            auto response_result2 = co_await connection.request("no_replier", {}, request_timeout);
+            auto& [response, status] = response_result2;
             auto elapsed = std::chrono::steady_clock::now() - start;
             (void)response;
             // Generous bounds: must not return near-instantly (proves the
@@ -482,10 +487,11 @@ TEST(connection_lifecycle, restores_subscription_after_reconnect) {
         [&](iconnection& connection) -> asio::awaitable<void> {
             const int count = connections.fetch_add(1, std::memory_order_acq_rel) + 1;
             if (count == 1) {
-                auto [subscription, status] = co_await connection.subscribe(
+                auto subscription_result3 = co_await connection.subscribe(
                     "events",
                     [](string_view, optional<string_view>,
                        std::span<const char>) -> asio::awaitable<void> { co_return; });
+                auto& [subscription, status] = subscription_result3;
                 if (status.failed())
                     connection.stop();
                 (void)subscription;
@@ -653,12 +659,14 @@ TEST(connection_callbacks, late_reply_is_not_delivered_to_a_later_request) {
         client_ioc,
         [&](iconnection& connection) -> asio::awaitable<void> {
             const std::string a = "A";
-            auto [ra, sa] = co_await connection.request(
+            auto ra_result = co_await connection.request(
                 "svc", std::span<const char>(a.data(), a.size()), std::chrono::milliseconds(100));
+            auto& [ra, sa] = ra_result;
             a_result = sa.ok() ? std::string(ra.payload.begin(), ra.payload.end()) : "timeout";
             const std::string b = "B";
-            auto [rb, sb] = co_await connection.request(
+            auto rb_result = co_await connection.request(
                 "svc", std::span<const char>(b.data(), b.size()), std::chrono::seconds(2));
+            auto& [rb, sb] = rb_result;
             b_result = sb.ok() ? std::string(rb.payload.begin(), rb.payload.end()) : sb.error();
             client_done.store(true, std::memory_order_release);
             watchdog.cancel();

@@ -231,13 +231,15 @@ public:
         }
 
         asio::ip::tcp::resolver::results_type endpoints;
-        auto [resolve_ec, resolve_timeout] = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
-            auto [ec, resolved] = co_await m_resolver.async_resolve(host, port, asio::as_tuple(asio::use_awaitable));
+        auto resolve_ec_result = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
+            auto ec_result = co_await m_resolver.async_resolve(host, port, asio::as_tuple(asio::use_awaitable));
+            auto& [ec, resolved] = ec_result;
             if (!ec) {
                 endpoints = std::move(resolved);
             }
             co_return ec;
         });
+        auto& [resolve_ec, resolve_timeout] = resolve_ec_result;
 
         if (resolve_timeout) {
             m_log->error("HTTP resolve timeout after {}ms", timeout_duration().count());
@@ -260,13 +262,15 @@ public:
                 co_return false;
             }
 
-            auto [connect_ec, connect_timeout] =
+            auto connect_ec_result =
                 co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
-                    auto [ec, ignored_endpoint] = co_await asio::async_connect(
+                    auto ec_result2 = co_await asio::async_connect(
                         m_ssl_socket->lowest_layer(), endpoints, asio::as_tuple(asio::use_awaitable));
+                    auto& [ec, ignored_endpoint] = ec_result2;
                     (void)ignored_endpoint;
                     co_return ec;
                 });
+            auto& [connect_ec, connect_timeout] = connect_ec_result;
 
             if (connect_timeout) {
                 m_log->error("HTTP connect timeout after {}ms", timeout_duration().count());
@@ -277,12 +281,14 @@ public:
                 co_return false;
             }
 
-            auto [handshake_ec, handshake_timeout] =
+            auto handshake_ec_result =
                 co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
-                    auto [ec] = co_await m_ssl_socket->async_handshake(
+                    auto ec_result3 = co_await m_ssl_socket->async_handshake(
                         asio::ssl::stream_base::client, asio::as_tuple(asio::use_awaitable));
+                    auto& [ec] = ec_result3;
                     co_return ec;
                 });
+            auto& [handshake_ec, handshake_timeout] = handshake_ec_result;
 
             if (handshake_timeout) {
                 m_log->error("HTTP TLS handshake timeout after {}ms", timeout_duration().count());
@@ -295,13 +301,15 @@ public:
         } else {
             m_socket = std::make_unique<asio::ip::tcp::socket>(m_ioc);
 
-            auto [connect_ec, connect_timeout] =
+            auto connect_ec_result2 =
                 co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
-                    auto [ec, ignored_endpoint] = co_await asio::async_connect(
+                    auto ec_result4 = co_await asio::async_connect(
                         *m_socket, endpoints, asio::as_tuple(asio::use_awaitable));
+                    auto& [ec, ignored_endpoint] = ec_result4;
                     (void)ignored_endpoint;
                     co_return ec;
                 });
+            auto& [connect_ec, connect_timeout] = connect_ec_result2;
 
             if (connect_timeout) {
                 m_log->error("HTTP connect timeout after {}ms", timeout_duration().count());
@@ -367,7 +375,8 @@ public:
                 co_return std::make_tuple("", true, false);
             }
 
-            auto [ec, bytes_read, timed_out] = co_await read_some_with_timeout(read_buf, sizeof(read_buf));
+            auto ec_result = co_await read_some_with_timeout(read_buf, sizeof(read_buf));
+            auto& [ec, bytes_read, timed_out] = ec_result;
             if (timed_out) {
                 m_log->error("HTTP read timeout after {}ms", timeout_duration().count());
                 co_return std::make_tuple("", true, true);
@@ -735,19 +744,22 @@ private:
     read_some_with_timeout(char* read_buf, size_t read_buf_size) {
         std::size_t bytes_read = 0;
 
-        auto [ec, timed_out] = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
+        auto ec_result2 = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
             if (m_use_ssl) {
-                auto [read_ec, n] = co_await m_ssl_socket->async_read_some(
+                auto read_ec_result = co_await m_ssl_socket->async_read_some(
                     asio::buffer(read_buf, read_buf_size), asio::as_tuple(asio::use_awaitable));
+                auto& [read_ec, n] = read_ec_result;
                 bytes_read = n;
                 co_return read_ec;
             }
 
-            auto [read_ec, n] = co_await m_socket->async_read_some(
+            auto read_ec_result2 = co_await m_socket->async_read_some(
                 asio::buffer(read_buf, read_buf_size), asio::as_tuple(asio::use_awaitable));
+            auto& [read_ec, n] = read_ec_result2;
             bytes_read = n;
             co_return read_ec;
         });
+        auto& [ec, timed_out] = ec_result2;
 
         co_return std::make_tuple(ec, bytes_read, timed_out);
     }
@@ -780,19 +792,22 @@ private:
         m_log->debug("HTTP request:\n{}", req_str);
 
         std::size_t bytes_written = 0;
-        auto [ec, timed_out] = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
+        auto ec_result3 = co_await run_with_timeout([&]() -> asio::awaitable<asio::error_code> {
             if (m_use_ssl) {
-                auto [write_ec, n] = co_await asio::async_write(
+                auto write_ec_result = co_await asio::async_write(
                     *m_ssl_socket, asio::buffer(req_str), asio::as_tuple(asio::use_awaitable));
+                auto& [write_ec, n] = write_ec_result;
                 bytes_written = n;
                 co_return write_ec;
             }
 
-            auto [write_ec, n] = co_await asio::async_write(
+            auto write_ec_result2 = co_await asio::async_write(
                 *m_socket, asio::buffer(req_str), asio::as_tuple(asio::use_awaitable));
+            auto& [write_ec, n] = write_ec_result2;
             bytes_written = n;
             co_return write_ec;
         });
+        auto& [ec, timed_out] = ec_result3;
 
         if (timed_out) {
             m_log->error("HTTP write timeout after {}ms", timeout_duration().count());
@@ -925,7 +940,8 @@ private:
         static constexpr size_t max_headers_size = 64 * 1024;
 
         while (headers.find("\r\n\r\n") == std::string::npos) {
-            auto [ec, bytes_read, timed_out] = co_await read_some_with_timeout(read_buf, sizeof(read_buf));
+            auto ec_result4 = co_await read_some_with_timeout(read_buf, sizeof(read_buf));
+            auto& [ec, bytes_read, timed_out] = ec_result4;
             if (timed_out) {
                 m_log->error("HTTP header read timeout after {}ms", timeout_duration().count());
                 co_return false;

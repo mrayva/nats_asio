@@ -72,8 +72,9 @@ inline asio::awaitable<void> read_stdin_lines(
     asio::streambuf buf;
 
     for (;;) {
-        auto [ec, bytes_read] = co_await asio::async_read_until(
+        auto ec_result = co_await asio::async_read_until(
             stdin_stream, buf, '\n', asio::as_tuple(asio::use_awaitable));
+        auto& [ec, bytes_read] = ec_result;
 
         if (ec) {
             if (ec == asio::error::eof || ec == asio::error::not_found) {

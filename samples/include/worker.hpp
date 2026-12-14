@@ -69,7 +69,8 @@ public:
         while (true) {
             timer.expires_after(std::chrono::seconds(m_stats_interval));
 
-            auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto ec_result = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+            auto& [ec] = ec_result;
 
             if (ec) {
                 co_return;

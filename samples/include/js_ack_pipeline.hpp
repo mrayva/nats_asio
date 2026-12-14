@@ -123,7 +123,7 @@ public:
             state.inbox_base = build_ack_inbox_base(i);
             std::string filter = state.inbox_base + ".*";
 
-            auto [sub, s] = co_await m_connections[i]->subscribe(
+            auto sub_result = co_await m_connections[i]->subscribe(
                 filter,
                 [this, i](nats_asio::string_view subject,
                           std::optional<nats_asio::string_view> /*reply*/,
@@ -131,6 +131,7 @@ public:
                     on_ack_message(i, subject, data);
                     co_return;
                 });
+            auto& [sub, s] = sub_result;
             if (s.failed()) {
                 co_return s;
             }
