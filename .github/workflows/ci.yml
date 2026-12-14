@@ -129,13 +129,30 @@ jobs:
           docker run -d --name nats-integration -p 4222:4222 -p 8222:8222 nats:latest -js -m 8222
           timeout 30 bash -c 'until curl -sf http://localhost:8222/varz > /dev/null; do sleep 1; done'
 
+      # server_topology_test starts, kills and restarts its own nats-server processes (a
+      # 3-node cluster, TLS servers), so it needs the binary rather than the container above.
+      - name: Install nats-server binary
+        if: matrix.tests == 'ON'
+        env:
+          NATS_SERVER_VERSION: 2.14.3
+          NATS_SERVER_SHA256: f3d0c820c749f81d717310fb00d4903919e70e3e66b268bd352a088b9788eb93
+        run: |
+          archive="${RUNNER_TEMP}/nats-server.tar.gz"
+          release="nats-server-v${NATS_SERVER_VERSION}-linux-amd64"
+          curl --fail --location --silent --show-error \
+            "https://github.com/nats-io/nats-server/releases/download/v${NATS_SERVER_VERSION}/${release}.tar.gz" \
+            --output "${archive}"
+          echo "${NATS_SERVER_SHA256}  ${archive}" | sha256sum --check
+          tar --extract --gzip --file "${archive}" --directory "${RUNNER_TEMP}"
+          mv "${RUNNER_TEMP}/${release}/nats-server" "${RUNNER_TEMP}/nats-server"
+
       - name: Integration tests
         if: matrix.tests == 'ON'
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --test-dir build-ci --output-on-failure -L integration
+        run: NATS_SERVER_BIN="${RUNNER_TEMP}/nats-server" ctest --test-dir build-ci --output-on-failure -L integration
 
   gcc-versions:
     runs-on: ubuntu-24.04

@@ -311,6 +311,19 @@ if(NATS_ASIO_BUILD_TESTS)
     )
     add_test(NAME public_headers_test COMMAND public_headers_test)
 
+    # Cluster failover and TLS against nats-server processes the test starts, kills and
+    # restarts itself. Needs NATS_SERVER_BIN=<nats-server binary>; skips without it.
+    add_executable(server_topology_test tests/server_topology_test.cpp)
+    target_link_libraries(server_topology_test PRIVATE nats_asio::nats_asio GTest::gtest_main)
+    set_target_properties(server_topology_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    )
+    add_test(NAME server_topology_test COMMAND server_topology_test)
+    set_tests_properties(server_topology_test PROPERTIES
+        LABELS "integration"
+        TIMEOUT 300
+    )
+
     # Regression tests that need a real nats-server rather than the fake
     # protocol server the tests above use (JetStream ack/nak timing isn't
     # worth faking). Skips (not fails) when no server is reachable.
