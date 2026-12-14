@@ -241,6 +241,7 @@ enum class error_code {
     not_connected = 100,
     connection_closed = 101,
     connection_timeout = 102,
+    no_responders = 103,       // nobody is subscribed to a request's subject
 
     // Protocol/parsing errors (2xx)
     protocol_error = 200,
@@ -289,6 +290,7 @@ inline const char* error_code_string(error_code code) noexcept {
         case error_code::not_connected: return "not connected";
         case error_code::connection_closed: return "connection closed";
         case error_code::connection_timeout: return "connection timeout";
+        case error_code::no_responders: return "no responders";
         case error_code::protocol_error: return "protocol error";
         case error_code::parse_error: return "parse error";
         case error_code::invalid_message: return "invalid message";

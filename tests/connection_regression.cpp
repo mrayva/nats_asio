@@ -755,3 +755,33 @@ TEST(connection_lifecycle, connect_attempt_times_out_without_info) {
     EXPECT_TRUE(connected.load(std::memory_order_acquire));
 }
 
+// NATS carries status only on the header block's first line ("NATS/1.0 404 No Messages"); the
+// parsers used to skip that line, so every Status check in the library was dead code.
+TEST(header_parsing, status_line_becomes_status_and_description_headers) {
+    const std::string with_status = "NATS/1.0 404 No Messages\r\nNats-Pending: 0\r\n\r\n";
+    auto h = parse_headers(with_status);
+    ASSERT_EQ(h.size(), 3u);
+    EXPECT_EQ(h[0], (std::pair<std::string, std::string>{"Status", "404"}));
+    EXPECT_EQ(h[1], (std::pair<std::string, std::string>{"Description", "No Messages"}));
+    EXPECT_EQ(h[2], (std::pair<std::string, std::string>{"Nats-Pending", "0"}));
+    EXPECT_EQ(status_code_of(h), 404);
+
+    auto v = parse_headers_view_impl(with_status);
+    ASSERT_EQ(v.size(), 3u);
+    EXPECT_EQ(v[0].first, "Status");
+    EXPECT_EQ(v[0].second, "404");
+    EXPECT_EQ(v[1].second, "No Messages");
+    EXPECT_EQ(status_code_of(v), 404);
+
+    const std::string code_only = "NATS/1.0 503\r\n\r\n";
+    auto c = parse_headers(code_only);
+    ASSERT_EQ(c.size(), 1u);
+    EXPECT_EQ(status_code_of(c), 503);
+
+    const std::string plain = "NATS/1.0\r\nX-Test: yes\r\n\r\n";
+    auto p = parse_headers(plain);
+    ASSERT_EQ(p.size(), 1u);
+    EXPECT_EQ(p[0].first, "X-Test");
+    EXPECT_EQ(status_code_of(p), 0);
+}
+

@@ -1310,6 +1310,53 @@ inline std::size_t headers_wire_size(const headers_t& headers) {
     return size;
 }
 
+// Splits a header block's first line, "NATS/1.0[ <code>[ <description>]]", into code and
+// description (both empty for a plain "NATS/1.0"). NATS carries status - 404 No Messages,
+// 408 Request Timeout, 503 No Responders, 100 Idle Heartbeat / FlowControl Request - only
+// there, never as a header; the parsers below surface it as "Status" and "Description" entries
+// (the convention other NATS clients use), ahead of the real headers.
+inline std::pair<string_view, string_view> split_status_line(string_view line) {
+    constexpr string_view version = "NATS/1.0";
+    if (!line.starts_with(version)) {
+        return {};
+    }
+    auto rest = line.substr(version.size());
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    const auto space = rest.find(' ');
+    auto code = rest.substr(0, space);
+    string_view description;
+    if (space != string_view::npos) {
+        description = rest.substr(space + 1);
+        while (!description.empty() && description.front() == ' ') description.remove_prefix(1);
+        while (!description.empty() && description.back() == ' ') description.remove_suffix(1);
+    }
+    return {code, description};
+}
+
+// Status code of a parsed header block (see split_status_line), or 0 if it has none.
+template <class Headers>
+int status_code_of(const Headers& headers) {
+    for (const auto& [key, value] : headers) {
+        if (key == "Status") {
+            int code = 0;
+            const string_view v(value);
+            std::from_chars(v.data(), v.data() + v.size(), code);
+            return code;
+        }
+    }
+    return 0;
+}
+
+template <class Headers>
+string_view status_description_of(const Headers& headers) {
+    for (const auto& [key, value] : headers) {
+        if (key == "Description") {
+            return string_view(value);
+        }
+    }
+    return {};
+}
+
 // Parse headers from NATS format using StringZilla for SIMD-accelerated search
 inline headers_t parse_headers(string_view data) {
     namespace sz = ashvardanian::stringzilla;
@@ -1319,9 +1366,15 @@ inline headers_t parse_headers(string_view data) {
     constexpr sz::string_view crlf("\r\n", 2);
     constexpr char colon = ':';
 
-    // Skip "NATS/1.0\r\n" prefix
     auto pos = sz_data.find(crlf);
     if (pos == sz::string_view::npos) return headers;
+    if (auto [code, description] = split_status_line(string_view(sz_data.data(), pos));
+        !code.empty()) {
+        headers.emplace_back("Status", std::string(code));
+        if (!description.empty()) {
+            headers.emplace_back("Description", std::string(description));
+        }
+    }
     sz_data = sz_data.substr(pos + 2);
 
     // Parse each header line until empty line
@@ -1360,9 +1413,15 @@ inline headers_view_t parse_headers_view_impl(string_view data) {
     constexpr sz::string_view crlf("\r\n", 2);
     constexpr char colon = ':';
 
-    // Skip "NATS/1.0\r\n" prefix
     auto pos = sz_data.find(crlf);
     if (pos == sz::string_view::npos) return headers;
+    if (auto [code, description] = split_status_line(string_view(sz_data.data(), pos));
+        !code.empty()) {
+        headers.emplace_back(string_view("Status"), code);
+        if (!description.empty()) {
+            headers.emplace_back(string_view("Description"), description);
+        }
+    }
     sz_data = sz_data.substr(pos + 2);
 
     // Parse each header line until empty line
@@ -3697,8 +3756,16 @@ private:
                 m_js_ack_waiters.erase(it);
 
                 js_pub_ack ack;
-                wait_state->ack_status = parse_js_pub_ack_payload(
-                    string_view(data.data(), data.size()), ack);
+                if (data.empty()) {
+                    // A real ack always has a JSON body; an empty reply is the server's
+                    // "503 No Responders" status (this router takes no headers to check it):
+                    // no stream captures the subject.
+                    wait_state->ack_status =
+                        status(error_code::no_responders, "no stream is bound to this subject");
+                } else {
+                    wait_state->ack_status = parse_js_pub_ack_payload(
+                        string_view(data.data(), data.size()), ack);
+                }
                 if (wait_state->ack_status.ok()) {
                     wait_state->ack = std::move(ack);
                 }
@@ -3802,6 +3869,11 @@ private:
         }
         if (state->failure) {
             co_return std::pair<message, status>{{}, *state->failure};
+        }
+        if (state->response.payload.empty() && status_code_of(state->response.headers) == 503) {
+            co_return std::pair<message, status>{
+                {}, status(error_code::no_responders,
+                           fmt::format("no responders on subject '{}'", subject))};
         }
         co_return std::pair<message, status>{std::move(state->response), status()};
     }
@@ -4020,8 +4092,23 @@ private:
 
         // Subscribe to delivery subject using headers callback for HMSG
         on_message_with_headers_cb headers_callback =
-            [js_sub, cb = std::move(cb)](const message& msg) -> asio::awaitable<void> {
+            [js_sub, weak = this->weak_from_this(), cb = std::move(cb)](
+                const message& msg) -> asio::awaitable<void> {
                 if (!js_sub->is_active()) {
+                    co_return;
+                }
+
+                // Status 100 is consumer control traffic, not a stream message: an idle heartbeat
+                // (no reply subject) or a flow-control request, which the consumer stops
+                // delivering until answered. Both used to reach the user callback as empty
+                // messages, and flow control was never answered, stalling the consumer.
+                if (msg.payload.empty() && status_code_of(msg.headers) == 100) {
+                    if (msg.reply_to) {
+                        if (auto self = weak.lock()) {
+                            (void)co_await self->publish(*msg.reply_to, std::span<const char>{},
+                                                         std::nullopt);
+                        }
+                    }
                     co_return;
                 }
 
@@ -4077,8 +4164,22 @@ private:
         auto js_sub = std::make_shared<js_subscription<SocketType>>(this, consumer_info, nullptr);
 
         on_message_zero_copy_cb zero_copy_callback =
-            [js_sub, cb = std::move(cb)](const message_view& msg) -> asio::awaitable<void> {
+            [js_sub, weak = this->weak_from_this(), cb = std::move(cb)](
+                const message_view& msg) -> asio::awaitable<void> {
                 if (!js_sub->is_active()) {
+                    co_return;
+                }
+
+                // Heartbeat / flow-control request: see the owning js_subscribe_impl above.
+                if (msg.payload.empty() && msg.headers.has_data() &&
+                    status_code_of(msg.headers) == 100) {
+                    if (msg.reply_to) {
+                        if (auto self = weak.lock()) {
+                            const std::string reply(*msg.reply_to); // the view dies at co_await
+                            (void)co_await self->publish(reply, std::span<const char>{},
+                                                         std::nullopt);
+                        }
+                    }
                     co_return;
                 }
 
@@ -4139,15 +4240,14 @@ private:
         // Subscribe to inbox using headers callback for HMSG
         on_message_with_headers_cb headers_callback =
             [state, batch](const message& msg) -> asio::awaitable<void> {
-                // Check for end of batch marker (status header indicates no messages or timeout)
-                // JetStream sends Status: 408 Request Timeout or Status: 404 No Messages
-                for (const auto& [key, value] : msg.headers) {
-                    if (key == "Status") {
-                        if (value == "408" || value == "404") {
-                            state->done.store(true);
-                            co_return;
-                        }
+                // A status message ends the batch - 404 No Messages, 408 Request Timeout, 409
+                // (e.g. a leadership change) - except 100 Idle Heartbeat, which only says the
+                // pull request is still alive.
+                if (const int code = status_code_of(msg.headers); code != 0) {
+                    if (code != 100) {
+                        state->done.store(true);
                     }
+                    co_return;
                 }
 
                 // Check for empty payload (also indicates end of batch)
@@ -4363,7 +4463,9 @@ private:
                 if (hdr_val == "404") {
                     co_return std::pair<kv_entry, status>{{}, status(error_code::key_not_found)};
                 }
-                co_return std::pair<kv_entry, status>{{}, status(fmt::format("error: {}", hdr_val))};
+                co_return std::pair<kv_entry, status>{
+                    {}, status(fmt::format("kv get failed: {} {}", hdr_val,
+                                           status_description_of(response.headers)))};
             }
             if (hdr_key == "Nats-Sequence") {
                 has_sequence = true;
@@ -4691,6 +4793,12 @@ private:
             // Check for error in response headers (404 means no more messages)
             bool is_error = false;
             bool has_sequence = false;
+            if (const int code = status_code_of(response.headers); code != 0 && code != 404) {
+                // Any other status (503, 408, ...) is a failure, not the end of the history.
+                co_return std::pair<std::vector<kv_entry>, status>{
+                    {}, status(fmt::format("kv history failed: {} {}", code,
+                                           status_description_of(response.headers)))};
+            }
             for (const auto& [hdr_key, hdr_val] : response.headers) {
                 if (hdr_key == "Status" && hdr_val.find("404") != std::string::npos) {
                     is_error = true;
@@ -5647,6 +5755,9 @@ private:
             {"verbose", o.verbose}, {"pedantic", o.pedantic}, {"name", name},
             {"lang", lang},         {"version", version},
             {"headers", true},      {"protocol", 1},
+            // The server answers a request nobody is subscribed to with an immediate
+            // "503 No Responders" status message; without this, such a request just timed out.
+            {"no_responders", true},
         };
 
         if (o.user.has_value()) {

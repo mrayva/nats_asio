@@ -1083,9 +1083,6 @@ asio::awaitable<bool> ensure_stream_for_subject_creates_updates_and_leaves_exist
 using test_case_fn = std::function<asio::awaitable<bool>(
     asio::io_context&, const std::string&, uint16_t, std::shared_ptr<spdlog::logger>)>;
 
-// Runs one test case on its own fresh io_context (each case owns its
-// connection's lifetime start to finish) under a hard timeout, and prints a
-// PASS/FAIL line matching nats_tool_integration.sh's convention.
 // kv_keys() used to return only the first reply of STREAM.INFO's subject listing, which the
 // server caps at 100,000 subjects - a bucket with more keys silently came back truncated. Fills
 // a memory bucket past one page (core publishes straight to the KV subjects, which the stream
@@ -1177,6 +1174,158 @@ asio::awaitable<bool> kv_keys_returns_every_key_past_one_server_page(
     co_return ok;
 }
 
+// The server reports "no subscribers" for a request with a 503 status message (when the client
+// asks for it with no_responders in CONNECT). The client used to neither ask nor parse status
+// lines, so such requests - and JetStream publishes to a subject no stream captures - only
+// failed after their full timeout.
+asio::awaitable<bool> requests_nobody_serves_fail_fast_with_no_responders(
+    asio::io_context& ioc, const std::string& host, uint16_t port,
+    std::shared_ptr<spdlog::logger> log) {
+    auto conn = nats_asio::connect(ioc, host, port);
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 100 && !conn->is_connected(); ++i) {
+        timer.expires_after(std::chrono::milliseconds(50));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    if (!conn->is_connected()) {
+        log->error("could not connect to nats-server");
+        co_return false;
+    }
+
+    bool ok = true;
+    const std::string body = "x";
+    std::span<const char> payload(body.data(), body.size());
+
+    auto start = std::chrono::steady_clock::now();
+    auto [resp, s] = co_await conn->request("regression.nobody_listens.request", payload,
+                                            std::chrono::milliseconds(5000));
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    (void)resp;
+    if (s.code() != nats_asio::error_code::no_responders || elapsed > std::chrono::seconds(1)) {
+        log->error("request: expected no_responders within 1s, got '{}' after {} ms", s.error(),
+                   std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+        ok = false;
+    }
+
+    start = std::chrono::steady_clock::now();
+    auto [ack, ps] = co_await conn->js_publish("regression.nobody_listens.js", payload,
+                                               std::chrono::milliseconds(5000), true);
+    elapsed = std::chrono::steady_clock::now() - start;
+    (void)ack;
+    if (ps.code() != nats_asio::error_code::no_responders || elapsed > std::chrono::seconds(1)) {
+        log->error("js_publish: expected no_responders within 1s, got '{}' after {} ms",
+                   ps.error(),
+                   std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+        ok = false;
+    }
+
+    conn->stop();
+    co_return ok;
+}
+
+// A push consumer with idle heartbeats and flow control receives status-100 control messages.
+// They used to reach the user callback as empty "messages" (status lines weren't parsed), and
+// flow-control requests were never answered, so a consumer that fell behind stalled. Pushes
+// enough data through a flow-controlled consumer to trigger flow control, then idles past
+// several heartbeats; every stream message must arrive and nothing else may reach the callback.
+asio::awaitable<bool> push_consumer_handles_heartbeats_and_flow_control(
+    asio::io_context& ioc, const std::string& host, uint16_t port,
+    std::shared_ptr<spdlog::logger> log) {
+    auto conn = nats_asio::connect(ioc, host, port);
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 100 && !conn->is_connected(); ++i) {
+        timer.expires_after(std::chrono::milliseconds(50));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    if (!conn->is_connected()) {
+        log->error("could not connect to nats-server");
+        co_return false;
+    }
+
+    const std::string stream = "REGRESSION_PUSH_FLOW_CONTROL";
+    const std::string subject = "regression.push_flow_control";
+    auto api = [&](const std::string& subj, const std::string& body)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        co_return co_await conn->request(subj, std::span<const char>(body.data(), body.size()),
+                                         std::chrono::milliseconds(5000));
+    };
+    (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
+    {
+        auto [resp, s] = co_await api("$JS.API.STREAM.CREATE." + stream,
+            "{\"name\":\"" + stream + "\",\"subjects\":[\"" + subject + "\"],"
+            "\"retention\":\"limits\",\"storage\":\"memory\",\"num_replicas\":1}");
+        std::string body(resp.payload.begin(), resp.payload.end());
+        if (s.failed() || body.find("\"error\"") != std::string::npos) {
+            log->error("failed to create stream: {} {}", s.error(), body);
+            conn->stop();
+            co_return false;
+        }
+    }
+
+    constexpr int kMessages = 4000;
+    const std::string value(16 * 1024, 'v'); // 64 MiB in all: well past flow-control thresholds
+    for (int i = 0; i < kMessages; ++i) {
+        auto st = conn->publish_queued(subject, std::span<const char>(value.data(), value.size()));
+        if (st.failed()) {
+            log->error("publish_queued failed at {}: {}", i, st.error());
+            conn->stop();
+            co_return false;
+        }
+        if (i % 256 == 0) (void)co_await conn->flush();
+    }
+    (void)co_await conn->flush();
+
+    auto received = std::make_shared<int>(0);
+    auto bogus = std::make_shared<int>(0);
+    nats_asio::js_consumer_config config;
+    config.stream = stream;
+    config.ack = nats_asio::js_ack_policy::none;
+    config.flow_control = true;
+    config.idle_heartbeat = std::chrono::milliseconds(100);
+    auto [sub, sub_status] = co_await conn->js_subscribe(
+        config,
+        [received, bogus, &value](nats_asio::ijs_subscription&,
+                                  const nats_asio::js_message& msg) -> asio::awaitable<void> {
+            if (msg.msg.payload.size() == value.size()) {
+                ++*received;
+            } else {
+                ++*bogus;
+            }
+            co_return;
+        });
+    if (sub_status.failed()) {
+        log->error("js_subscribe failed: {}", sub_status.error());
+        conn->stop();
+        co_return false;
+    }
+
+    for (int i = 0; i < 300 && *received < kMessages; ++i) {
+        timer.expires_after(std::chrono::milliseconds(50));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    // Idle past several heartbeats.
+    timer.expires_after(std::chrono::milliseconds(500));
+    co_await timer.async_wait(asio::use_awaitable);
+
+    bool ok = true;
+    if (*received != kMessages) {
+        log->error("received {} of {} messages (consumer stalled?)", *received, kMessages);
+        ok = false;
+    }
+    if (*bogus != 0) {
+        log->error("{} control/empty messages reached the user callback", *bogus);
+        ok = false;
+    }
+
+    sub->stop();
+    (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
+    conn->stop();
+    co_return ok;
+}
+
+// Runs one test case on its own fresh io_context (each case owns its
+// connection's lifetime start to finish) under a hard timeout, and prints a
+// PASS/FAIL line matching nats_tool_integration.sh's convention.
 bool run_case(const std::string& name, const std::string& host, uint16_t port,
               const std::shared_ptr<spdlog::logger>& log, test_case_fn test_fn) {
     asio::io_context ioc;
@@ -1238,6 +1387,10 @@ int main() {
 
     all_ok = run_case("kv_keys_returns_every_key_past_one_server_page", host, port, log,
                       kv_keys_returns_every_key_past_one_server_page) && all_ok;
+    all_ok = run_case("requests_nobody_serves_fail_fast_with_no_responders", host, port, log,
+                      requests_nobody_serves_fail_fast_with_no_responders) && all_ok;
+    all_ok = run_case("push_consumer_handles_heartbeats_and_flow_control", host, port, log,
+                      push_consumer_handles_heartbeats_and_flow_control) && all_ok;
 
     return all_ok ? 0 : 1;
 }
