@@ -621,8 +621,23 @@ struct connection_stats {
 };
 
 struct connect_config {
+    // The server to connect to. Optional when `servers` is set; when both are given, this one
+    // comes first in the pool.
     std::string address;
-    uint16_t port;
+    uint16_t port = 4222;
+
+    // Further servers - typically the other members of a NATS cluster - to fail over to:
+    // "host", "host:port", "nats://host:port", "tls://host:port", "[ipv6]:port" (default port
+    // 4222; any user:pass@ prefix is ignored - use user/password/token). Each connection attempt
+    // takes the next server in the pool; reconnect backoff applies only once every server in it
+    // has failed in a row, and after a dropped connection the next server is tried first.
+    std::vector<std::string> servers;
+
+    // Add the servers the connected server advertises (its INFO connect_urls - the cluster's
+    // other client ports) to the pool, so a client given one cluster member can fail over to
+    // the rest. With TLS, discovered servers (advertised as IP addresses) are verified against
+    // the host name of the first configured server, as other NATS clients do.
+    bool discover_servers = true;
 
     bool verbose = false;
     bool pedantic = false;
@@ -634,7 +649,7 @@ struct connect_config {
     // Exponential backoff configuration for reconnection
     uint32_t retry_initial_delay_ms = 1000;  // Initial delay in milliseconds
     uint32_t retry_max_delay_ms = 30000;     // Maximum delay cap in milliseconds
-    uint32_t retry_max_attempts = 0;         // 0 = unlimited retries
+    uint32_t retry_max_attempts = 0;         // 0 = unlimited; with several servers, counts rounds over the pool
     float retry_jitter_factor = 0.5f;        // Jitter factor (0.0-1.0), adds ±jitter% randomness
 
     // Largest message this client accepts from the server, in bytes (0 = no limit). Deliberately
@@ -709,6 +724,9 @@ struct iconnection {
     virtual ~iconnection() = default;
 
     virtual void start(const connect_config& conf) = 0;
+
+    // "host:port" of the server currently connected to; empty while disconnected.
+    [[nodiscard]] virtual std::string connected_server() const { return {}; }
 
     virtual void stop() noexcept = 0;
 

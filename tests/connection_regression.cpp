@@ -987,3 +987,175 @@ TEST(connection_lifecycle, lost_connection_reason_is_reported) {
     EXPECT_EQ(errors[0], "connection lost: closed by the server");
 }
 
+TEST(server_pool, parses_server_addresses) {
+    auto check = [](std::string_view in, std::string host, uint16_t port) {
+        auto a = parse_server_address(in);
+        ASSERT_TRUE(a.has_value()) << in;
+        EXPECT_EQ(a->host, host) << in;
+        EXPECT_EQ(a->port, port) << in;
+    };
+    check("nats1", "nats1", 4222);
+    check("nats1:4333", "nats1", 4333);
+    check("nats://nats1:4333", "nats1", 4333);
+    check("tls://user:pass@nats1:4443/", "nats1", 4443);
+    check(" 10.0.0.5:4222 ", "10.0.0.5", 4222);
+    check("[::1]:4999", "::1", 4999);
+    check("[fe80::1]", "fe80::1", 4222);
+    check("::1", "::1", 4222);
+    EXPECT_FALSE(parse_server_address("").has_value());
+    EXPECT_FALSE(parse_server_address("nats://").has_value());
+    EXPECT_FALSE(parse_server_address("host:notaport").has_value());
+    EXPECT_FALSE(parse_server_address("host:70000").has_value());
+    EXPECT_FALSE(parse_server_address("[::1").has_value());
+    EXPECT_EQ((server_address{"::1", 4222}).to_string(), "[::1]:4222");
+}
+
+namespace {
+
+// A fake server on its own acceptor: serves up to `connections` clients one after another
+// (INFO with optional extra fields, read CONNECT, then hold the connection until `release` is
+// set or close it straight away when `close_after_connect`). Accept is polled with a deadline.
+struct fake_cluster_node {
+    asio::io_context ioc;
+    asio::ip::tcp::acceptor acceptor{ioc, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0)};
+    std::atomic<int> served{0};
+    std::atomic<bool> release{false};
+    std::thread thread;
+
+    void run(int connections, std::string info_extra, bool close_after_connect) {
+        acceptor.non_blocking(true);
+        thread = std::thread([this, connections, info_extra, close_after_connect] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            for (int i = 0; i < connections; ++i) {
+                asio::error_code ec;
+                asio::ip::tcp::socket socket(ioc);
+                do {
+                    acceptor.accept(socket, ec);
+                    if (ec == asio::error::would_block)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                } while (ec == asio::error::would_block &&
+                         std::chrono::steady_clock::now() < deadline && !release.load());
+                if (ec)
+                    return;
+                socket.non_blocking(false);
+                const std::string info =
+                    "INFO {\"max_payload\":1048576,\"headers\":true" + info_extra + "}\r\n";
+                asio::write(socket, asio::buffer(info), ec);
+                asio::streambuf buffer;
+                (void)read_line(socket, buffer, ec); // CONNECT
+                if (ec)
+                    return;
+                served.fetch_add(1);
+                if (!close_after_connect) {
+                    while (!release.load())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                socket.close(ec);
+            }
+        });
+    }
+    uint16_t port() const { return acceptor.local_endpoint().port(); }
+    std::string address() const { return "127.0.0.1:" + std::to_string(port()); }
+    ~fake_cluster_node() {
+        release.store(true);
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
+// Runs a client with `config` until it has connected `want` times (or `max_time` passes);
+// returns the server it was connected to each time.
+std::vector<std::string> run_pool_client(connect_config config, int want,
+                                         std::chrono::milliseconds max_time) {
+    asio::io_context ioc;
+    std::vector<std::string> connected_to;
+    auto conn = create_connection(
+        ioc,
+        [&](iconnection& c) -> asio::awaitable<void> {
+            connected_to.push_back(c.connected_server());
+            if (static_cast<int>(connected_to.size()) >= want)
+                c.stop();
+            co_return;
+        },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+    config.retry_jitter_factor = 0;
+    conn->start(config);
+    ioc.run_for(max_time);
+    conn->stop();
+    ioc.run_for(std::chrono::milliseconds(100));
+    return connected_to;
+}
+
+uint16_t closed_port() {
+    asio::io_context tmp;
+    asio::ip::tcp::acceptor probe(tmp, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    return probe.local_endpoint().port();
+}
+
+} // namespace
+
+// The first server is down: the client must move on to the next one at once, not after the
+// reconnect backoff (set to 10 s here, far beyond the test's budget).
+TEST(server_pool, initial_connect_skips_a_dead_server_without_backing_off) {
+    fake_cluster_node b;
+    b.run(1, "", false);
+    connect_config config;
+    config.servers = {"127.0.0.1:" + std::to_string(closed_port()), b.address()};
+    config.retry_initial_delay_ms = 10000;
+    const auto start = std::chrono::steady_clock::now();
+    auto connected = run_pool_client(config, 1, std::chrono::seconds(3));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    ASSERT_EQ(connected.size(), 1u);
+    EXPECT_EQ(connected[0], b.address());
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+}
+
+// The server the client is on goes away for good: it must fail over to another configured one.
+TEST(server_pool, fails_over_when_the_connected_server_goes_away) {
+    fake_cluster_node a;
+    fake_cluster_node b;
+    a.run(1, "", true); // serves once, then nothing listens there any more
+    b.run(1, "", false);
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = a.port();
+    config.servers = {b.address()};
+    config.retry_initial_delay_ms = 10000;
+    const auto a_address = a.address();
+    auto connected = run_pool_client(config, 2, std::chrono::seconds(3));
+    ASSERT_EQ(connected.size(), 2u);
+    EXPECT_EQ(connected[0], a_address);
+    EXPECT_EQ(connected[1], b.address());
+}
+
+// Only one cluster member is configured; the others are learnt from its INFO connect_urls.
+TEST(server_pool, fails_over_to_servers_discovered_from_info) {
+    fake_cluster_node b;
+    b.run(1, "", false);
+    fake_cluster_node a;
+    a.run(1, ",\"connect_urls\":[\"" + b.address() + "\"]", true);
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = a.port();
+    config.retry_initial_delay_ms = 10000;
+    auto connected = run_pool_client(config, 2, std::chrono::seconds(3));
+    ASSERT_EQ(connected.size(), 2u);
+    EXPECT_EQ(connected[1], b.address());
+
+    // ...and not when discovery is turned off.
+    fake_cluster_node c;
+    c.run(1, "", false);
+    fake_cluster_node d;
+    d.run(1, ",\"connect_urls\":[\"" + c.address() + "\"]", true);
+    connect_config no_discovery;
+    no_discovery.address = "127.0.0.1";
+    no_discovery.port = d.port();
+    no_discovery.discover_servers = false;
+    no_discovery.retry_initial_delay_ms = 50;
+    no_discovery.retry_max_delay_ms = 50;
+    auto only_d = run_pool_client(no_discovery, 2, std::chrono::milliseconds(600));
+    EXPECT_EQ(only_d.size(), 1u);
+    EXPECT_EQ(c.served.load(), 0);
+}
+

@@ -49,6 +49,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #include <asio/use_awaitable.hpp>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <concepts>
 #include <concurrentqueue/moodycamel/concurrentqueue.h>
@@ -1264,6 +1265,79 @@ inline std::string random_inbox_token() {
     return token;
 }
 
+// One entry of the server pool (see connect_config::servers).
+struct server_address {
+    std::string host;
+    uint16_t port = 4222;
+    bool discovered = false; // learnt from INFO connect_urls rather than configured
+
+    std::string to_string() const {
+        return host.find(':') != std::string::npos ? fmt::format("[{}]:{}", host, port)
+                                                   : fmt::format("{}:{}", host, port);
+    }
+};
+
+// Parses "host", "host:port", "scheme://[user[:pass]@]host[:port][/...]" or "[v6]:port".
+// Returns nullopt for an unparseable entry.
+inline std::optional<server_address> parse_server_address(std::string_view url,
+                                                          uint16_t default_port = 4222) {
+    auto trim = [](std::string_view v) {
+        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.remove_prefix(1);
+        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.remove_suffix(1);
+        return v;
+    };
+    url = trim(url);
+    if (auto scheme = url.find("://"); scheme != std::string_view::npos) {
+        url.remove_prefix(scheme + 3);
+    }
+    if (auto slash = url.find('/'); slash != std::string_view::npos) {
+        url = url.substr(0, slash);
+    }
+    if (auto at = url.rfind('@'); at != std::string_view::npos) {
+        url.remove_prefix(at + 1);
+    }
+    if (url.empty()) {
+        return std::nullopt;
+    }
+
+    server_address out;
+    out.port = default_port;
+    std::string_view port_part;
+    if (url.front() == '[') {
+        const auto close = url.find(']');
+        if (close == std::string_view::npos || close == 1) return std::nullopt;
+        out.host = std::string(url.substr(1, close - 1));
+        auto rest = url.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':') return std::nullopt;
+            port_part = rest.substr(1);
+        }
+    } else {
+        const auto colon = url.find(':');
+        if (colon != std::string_view::npos && url.find(':', colon + 1) != std::string_view::npos) {
+            out.host = std::string(url); // bare IPv6 address, no port
+        } else if (colon != std::string_view::npos) {
+            out.host = std::string(url.substr(0, colon));
+            port_part = url.substr(colon + 1);
+        } else {
+            out.host = std::string(url);
+        }
+    }
+    if (out.host.empty()) {
+        return std::nullopt;
+    }
+    if (!port_part.empty()) {
+        unsigned port = 0;
+        auto [ptr, ec] = std::from_chars(port_part.data(), port_part.data() + port_part.size(), port);
+        if (ec != std::errc{} || ptr != port_part.data() + port_part.size() || port == 0 ||
+            port > 65535) {
+            return std::nullopt;
+        }
+        out.port = static_cast<uint16_t>(port);
+    }
+    return out;
+}
+
 inline std::string generate_inbox() {
     static const std::string prefix = "_INBOX." + random_inbox_token() + ".";
     static std::atomic<uint64_t> counter{0};
@@ -2431,6 +2505,20 @@ public:
         asio::co_spawn(
             m_strand, [self, conf]() -> awaitable<void> { co_await self->run(conf); },
             asio::detached);
+    }
+
+    [[nodiscard]] virtual std::string connected_server() const override {
+        std::lock_guard<std::mutex> lock(m_connected_server_mutex);
+        return m_connected_server;
+    }
+
+    void add_server(server_address server) {
+        for (const auto& known : m_servers) {
+            if (known.host == server.host && known.port == server.port) {
+                return;
+            }
+        }
+        m_servers.push_back(std::move(server));
     }
 
     virtual void stop() noexcept override {
@@ -5075,6 +5163,14 @@ private:
                 m_max_payload.store(static_cast<std::size_t>(advertised),
                                     std::memory_order_release);
             }
+            if (m_discover_servers) {
+                parser.for_each_string_in_array("connect_urls", [this](std::string_view url) {
+                    if (auto server = parse_server_address(url)) {
+                        server->discovered = true;
+                        add_server(std::move(*server));
+                    }
+                });
+            }
         } else {
             std::string err_msg = fmt::format("failed to parse INFO from server: {}", parser.error());
             co_await on_error(err_msg);
@@ -5293,7 +5389,7 @@ private:
         co_return;
     }
 
-    awaitable<status> do_connect(const connect_config& conf) {
+    awaitable<status> do_connect(const connect_config& conf, const server_address& server) {
         // Closing the socket when the deadline passes fails whichever step is pending.
         asio::steady_timer deadline(co_await asio::this_coro::executor);
         bool timed_out = false;
@@ -5316,10 +5412,13 @@ private:
         try {
             tcp::resolver res(m_io);
             auto results =
-                co_await res.async_resolve(conf.address, std::to_string(conf.port), use_awaitable);
+                co_await res.async_resolve(server.host, std::to_string(server.port), use_awaitable);
 
             if constexpr (std::is_same_v<SocketType, ssl_socket>) {
-                co_await reset_tls_stream(conf.address);
+                // Discovered servers are advertised by IP address; their certificates name the
+                // cluster's host name, which is taken from the first configured server.
+                co_await reset_tls_stream(server.discovered ? m_tls_name_for_discovered
+                                                            : server.host);
             }
 
             // stop() closes the socket, but async_connect opens a closed socket again: a stop()
@@ -5454,21 +5553,52 @@ private:
         std::random_device rd;
         std::mt19937 rng(rd());
 
+        // Server pool: address/port first, then `servers`; discovery may add more (on_info).
+        m_servers.clear();
+        m_server_index = 0;
+        m_discover_servers = conf.discover_servers;
+        if (!conf.address.empty()) {
+            add_server(server_address{conf.address, conf.port, false});
+        }
+        for (const auto& url : conf.servers) {
+            if (auto server = parse_server_address(url)) {
+                add_server(std::move(*server));
+            } else if (m_error_cb) {
+                co_await m_error_cb(*this, fmt::format("ignoring invalid server address '{}'", url));
+            }
+        }
+        if (m_servers.empty()) {
+            if (m_error_cb) {
+                co_await m_error_cb(*this, "no server address configured");
+            }
+            co_return;
+        }
+        m_tls_name_for_discovered = m_servers.front().host;
+        std::size_t failed_in_round = 0;
+
         for (;;) {
             if (m_stop_flag) {
                 co_return;
             }
 
             if (!m_is_connected) {
-                auto s = co_await do_connect(conf);
+                const server_address server = m_servers[m_server_index % m_servers.size()];
+                auto s = co_await do_connect(conf, server);
                 if (s.failed() && !m_stop_flag && m_error_cb) {
                     // Failed attempts were retried silently: a rejected TLS certificate, an auth
                     // error or an unreachable server left the caller with no hint why it never
                     // connected. Backoff bounds how often this fires.
-                    co_await m_error_cb(*this, fmt::format("connecting to {}:{} failed: {}",
-                                                           conf.address, conf.port, s.error()));
+                    co_await m_error_cb(*this, fmt::format("connecting to {} failed: {}",
+                                                           server.to_string(), s.error()));
                 }
                 if (s.failed()) {
+                    // Move on to the next server straight away; back off only once every server
+                    // in the pool has failed in a row.
+                    m_server_index = (m_server_index + 1) % m_servers.size();
+                    if (++failed_in_round < m_servers.size()) {
+                        continue;
+                    }
+                    failed_in_round = 0;
                     // Check max attempts (0 = unlimited)
                     if (conf.retry_max_attempts > 0 && retry_count >= conf.retry_max_attempts) {
                         if (m_error_cb) {
@@ -5502,6 +5632,11 @@ private:
                 // Reset backoff on successful connection
                 retry_delay_ms = conf.retry_initial_delay_ms;
                 retry_count = 0;
+                failed_in_round = 0;
+                {
+                    std::lock_guard<std::mutex> lock(m_connected_server_mutex);
+                    m_connected_server = server.to_string();
+                }
 
                 // Update stats for reconnection
                 if (m_stats.reconnect_count.load(std::memory_order_relaxed) > 0 ||
@@ -5625,6 +5760,14 @@ private:
                 asio::error_code ec;
                 m_socket.close(ec);
                 m_buf.consume(m_buf.size());
+                {
+                    std::lock_guard<std::mutex> lock(m_connected_server_mutex);
+                    m_connected_server.clear();
+                }
+                // Try another server first: the one just lost may be down for good.
+                if (!m_servers.empty()) {
+                    m_server_index = (m_server_index + 1) % m_servers.size();
+                }
 
                 if (m_disconnected_cb) {
                     co_await m_disconnected_cb(*this);
@@ -5900,6 +6043,13 @@ private:
     std::deque<std::shared_ptr<asio::steady_timer>> m_write_waiters;
     // Bumped on every disconnect (strand only); see guarded_socket_write.
     uint64_t m_connection_epoch{0};
+    // Server pool (strand only) - see connect_config::servers / discover_servers.
+    std::vector<server_address> m_servers;
+    std::size_t m_server_index{0};
+    bool m_discover_servers{true};
+    std::string m_tls_name_for_discovered;
+    mutable std::mutex m_connected_server_mutex;
+    std::string m_connected_server;
 
     // KV prefix cache for efficient subject building
     mutable kv_prefix_cache m_kv_cache;
