@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace nats_asio;
 
@@ -30,6 +31,16 @@ std::string read_line(asio::ip::tcp::socket& socket, asio::streambuf& buffer,
 void send_info(asio::ip::tcp::socket& socket, asio::error_code& ec) {
     static const std::string info = "INFO {\"max_payload\":1048576,\"headers\":true}\r\n";
     asio::write(socket, asio::buffer(info), ec);
+}
+
+// request() subscribes one wildcard "<inbox>.*" for all its replies and publishes each request
+// with reply subject "<inbox>.<token>".
+bool reply_matches_sub(const std::string& sub, const std::string& reply) {
+    if (sub.size() < 2 || !sub.ends_with(".*"))
+        return sub == reply;
+    const auto prefix = sub.substr(0, sub.size() - 1); // keep the '.'
+    return reply.size() > prefix.size() && reply.starts_with(prefix) &&
+           reply.find('.', prefix.size()) == std::string::npos;
 }
 
 std::pair<std::string, std::string> parse_sub(const std::string& line) {
@@ -134,7 +145,7 @@ TEST(connection_callbacks, request_from_message_callback_is_reentrant) {
         std::string reply;
         std::size_t size = 1;
         request >> op >> subject >> reply >> size;
-        if (ec || reply_sub.first != reply || subject != "service" || size != 0)
+        if (ec || !reply_matches_sub(reply_sub.first, reply) || subject != "service" || size != 0)
             return;
 
         const std::string headers = "NATS/1.0\r\nX-Test: yes\r\n\r\n";
@@ -300,7 +311,7 @@ TEST(connection_callbacks, request_from_connected_callback_is_reentrant) {
         std::string reply;
         std::size_t size = 1;
         request >> op >> subject >> reply >> size;
-        if (ec || reply_sub.first != reply || subject != "startup" || size != 0) return;
+        if (ec || !reply_matches_sub(reply_sub.first, reply) || subject != "startup" || size != 0) return;
 
         const std::string response =
             "MSG " + reply + " " + reply_sub.second + " 2\r\nok\r\n";
@@ -379,7 +390,7 @@ TEST(connection_callbacks, request_times_out_promptly_when_no_reply_arrives) {
         std::string reply;
         std::size_t size = 1;
         request >> op >> subject >> reply >> size;
-        server_ok.store(!ec && reply_sub.first == reply && subject == "no_replier" && size == 0,
+        server_ok.store(!ec && reply_matches_sub(reply_sub.first, reply) && subject == "no_replier" && size == 0,
                         std::memory_order_release);
         // Deliberately never send a reply - that's the case under test.
         // Keep the socket (and so the connection) open until the client is
@@ -578,3 +589,169 @@ TEST(connection_lifecycle, reconnects_after_unanswered_pings) {
     EXPECT_EQ(accepted.load(std::memory_order_acquire), 2) << "client never reconnected";
     EXPECT_EQ(connections.load(std::memory_order_acquire), 2);
 }
+
+// A reply that arrives after its request timed out must not be returned to a later request.
+// Inboxes used to be recycled through a pool, so request B - reusing A's inbox - got A's late
+// reply as its answer. The fake server holds A's reply until B has been published, then sends
+// A's reply followed by B's. It understands both the old protocol shape (a SUB per inbox) and
+// the new one (a single wildcard SUB).
+TEST(connection_callbacks, late_reply_is_not_delivered_to_a_later_request) {
+    asio::io_context server_ioc;
+    asio::ip::tcp::acceptor acceptor(server_ioc,
+                                     asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acceptor.local_endpoint().port();
+    std::atomic<bool> client_done{false};
+
+    std::thread server([&] {
+        asio::error_code ec;
+        asio::ip::tcp::socket socket(server_ioc);
+        acceptor.accept(socket, ec);
+        if (ec)
+            return;
+        send_info(socket, ec);
+        asio::streambuf buffer;
+        (void)read_line(socket, buffer, ec); // CONNECT
+        std::vector<std::pair<std::string, std::string>> subs; // subject, sid
+        std::vector<std::string> replies;                      // reply subject per PUB
+        while (!ec && replies.size() < 2) {
+            const auto line = read_line(socket, buffer, ec);
+            if (line.starts_with("SUB ")) {
+                subs.push_back(parse_sub(line));
+            } else if (line.starts_with("PUB ")) {
+                std::istringstream in(line);
+                std::string op, subject, reply;
+                in >> op >> subject >> reply;
+                replies.push_back(reply);
+                (void)read_line(socket, buffer, ec); // payload
+            }
+        }
+        auto send_reply = [&](const std::string& reply, const std::string& payload) {
+            for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
+                if (reply_matches_sub(it->first, reply)) {
+                    const std::string msg = "MSG " + reply + " " + it->second + " " +
+                                            std::to_string(payload.size()) + "\r\n" + payload +
+                                            "\r\n";
+                    asio::write(socket, asio::buffer(msg), ec);
+                    return;
+                }
+            }
+        };
+        if (replies.size() == 2) {
+            send_reply(replies[0], "reply-for-A");
+            send_reply(replies[1], "reply-for-B");
+        }
+        while (!client_done.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    });
+
+    asio::io_context client_ioc;
+    asio::steady_timer watchdog(client_ioc);
+    std::string a_result;
+    std::string b_result;
+    auto conn = create_connection(
+        client_ioc,
+        [&](iconnection& connection) -> asio::awaitable<void> {
+            const std::string a = "A";
+            auto [ra, sa] = co_await connection.request(
+                "svc", std::span<const char>(a.data(), a.size()), std::chrono::milliseconds(100));
+            a_result = sa.ok() ? std::string(ra.payload.begin(), ra.payload.end()) : "timeout";
+            const std::string b = "B";
+            auto [rb, sb] = co_await connection.request(
+                "svc", std::span<const char>(b.data(), b.size()), std::chrono::seconds(2));
+            b_result = sb.ok() ? std::string(rb.payload.begin(), rb.payload.end()) : sb.error();
+            client_done.store(true, std::memory_order_release);
+            watchdog.cancel();
+            connection.stop();
+        },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    config.inbox_pool_size = 1; // made the old inbox reuse deterministic
+    conn->start(config);
+    watchdog.expires_after(std::chrono::seconds(4));
+    watchdog.async_wait([&](const asio::error_code& ec) {
+        if (!ec) {
+            client_done.store(true, std::memory_order_release);
+            conn->stop();
+        }
+    });
+    client_ioc.run();
+    server.join();
+
+    EXPECT_EQ(a_result, "timeout");
+    EXPECT_EQ(b_result, "reply-for-B");
+}
+
+// A server that accepts the TCP connection but never sends INFO must not stall the client: the
+// attempt times out and is retried.
+TEST(connection_lifecycle, connect_attempt_times_out_without_info) {
+    asio::io_context server_ioc;
+    asio::ip::tcp::acceptor acceptor(server_ioc,
+                                     asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acceptor.local_endpoint().port();
+    std::atomic<int> accepted{0};
+
+    acceptor.non_blocking(true);
+    std::thread server([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        asio::ip::tcp::socket silent(server_ioc);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            asio::error_code ec;
+            asio::ip::tcp::socket socket(server_ioc);
+            do {
+                acceptor.accept(socket, ec);
+                if (ec == asio::error::would_block)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (ec == asio::error::would_block && std::chrono::steady_clock::now() < deadline);
+            if (ec)
+                return;
+            socket.non_blocking(false);
+            accepted.fetch_add(1, std::memory_order_acq_rel);
+            if (attempt == 0) {
+                silent = std::move(socket); // keep it open, say nothing
+                continue;
+            }
+            send_info(socket, ec);
+            asio::streambuf buffer;
+            (void)read_line(socket, buffer, ec); // CONNECT
+            (void)read_line(socket, buffer, ec); // until the client closes
+        }
+    });
+
+    asio::io_context client_ioc;
+    asio::steady_timer watchdog(client_ioc);
+    std::atomic<bool> connected{false};
+    auto conn = create_connection(
+        client_ioc,
+        [&](iconnection& connection) -> asio::awaitable<void> {
+            connected.store(true, std::memory_order_release);
+            watchdog.cancel();
+            connection.stop();
+            co_return;
+        },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    config.connect_timeout_ms = 200;
+    config.retry_initial_delay_ms = 1;
+    config.retry_max_delay_ms = 1;
+    config.retry_jitter_factor = 0;
+    conn->start(config);
+    watchdog.expires_after(std::chrono::seconds(3));
+    watchdog.async_wait([&](const asio::error_code& ec) {
+        if (!ec)
+            conn->stop();
+    });
+    client_ioc.run();
+    server.join();
+
+    EXPECT_EQ(accepted.load(std::memory_order_acquire), 2);
+    EXPECT_TRUE(connected.load(std::memory_order_acquire));
+}
+

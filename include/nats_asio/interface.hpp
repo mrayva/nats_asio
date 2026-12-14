@@ -641,6 +641,11 @@ struct connect_config {
     // can be far larger, and rejecting those as protocol errors dropped the connection.
     std::size_t max_incoming_bytes = 64 * 1024 * 1024;
 
+    // Bound on one connection attempt - TCP connect, the server's INFO, the TLS handshake - after
+    // which it counts as failed and is retried (0 = unbounded). Without it, a server that accepted
+    // the connection but never sent INFO stalled the client forever.
+    uint32_t connect_timeout_ms = 5000;
+
     // Socket buffer tuning (0 = use system defaults)
     uint32_t send_buffer_size = 0;     // SO_SNDBUF - send buffer size in bytes
     uint32_t recv_buffer_size = 0;     // SO_RCVBUF - receive buffer size in bytes
@@ -659,7 +664,8 @@ struct connect_config {
     uint32_t compression_threshold = 0;  // Min payload size for compression (0 = disabled)
     int compression_level = 3;           // zstd compression level (1-22, 3 = default)
 
-    // Inbox pool size for request-reply pattern (0 = generate new each time)
+    // No longer used: inboxes are never reused (a reply arriving after its request had timed out
+    // used to reach whichever later request reused the inbox). Kept so existing code compiles.
     uint32_t inbox_pool_size = 64;
 
     // Publish retry configuration (0 = disabled)

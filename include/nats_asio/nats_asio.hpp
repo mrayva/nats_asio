@@ -1248,10 +1248,26 @@ inline std::span<const char> restore_arg(const std::shared_ptr<std::vector<char>
 }
 
 // Generate unique inbox for request-reply
+// Inbox subjects are "_INBOX.<22 random base62 chars>.<counter>": the random part is drawn once
+// per process, so inboxes never repeat within a process (counter) and two clients practically
+// never pick the same one. (They used to be the monotonic clock plus a counter starting at 0 in
+// every process - nothing random - so two clients on one host could collide, and then each
+// received the other's replies.)
+inline std::string random_inbox_token() {
+    static constexpr char chars[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    std::random_device rd;
+    std::mt19937_64 rng((static_cast<uint64_t>(rd()) << 32) ^ rd());
+    std::string token;
+    token.reserve(22);
+    for (int i = 0; i < 22; ++i) token.push_back(chars[rng() % 62]);
+    return token;
+}
+
 inline std::string generate_inbox() {
+    static const std::string prefix = "_INBOX." + random_inbox_token() + ".";
     static std::atomic<uint64_t> counter{0};
-    auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    return fmt::format("_INBOX.{}.{}", now, counter++);
+    return prefix + std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
 // Serialize headers to NATS format: "NATS/1.0\r\nKey: Value\r\n...\r\n"
@@ -3495,8 +3511,89 @@ private:
     struct request_state {
         std::atomic<bool> received{false};
         message response;
+        // Set instead of response when the connection drops while the request is pending.
+        std::optional<status> failure;
         std::shared_ptr<asio::steady_timer> wake_timer;
     };
+
+    void fail_pending_requests(const status& s) {
+        for (auto& [token, state] : m_request_waiters) {
+            if (!state->received.exchange(true)) {
+                state->failure = s;
+                if (state->wake_timer) state->wake_timer->cancel();
+            }
+        }
+        m_request_waiters.clear();
+    }
+
+    // One wildcard subscription, "<inbox base>.*", receives the replies to every request():
+    // each request publishes with reply subject "<inbox base>.<token>" and is woken by the router
+    // when that token's reply arrives. Requests used to subscribe a fresh inbox each (SUB + PUB +
+    // UNSUB per request) and recycle inboxes through a pool - so a reply arriving after its
+    // request had timed out reached whichever later request reused that inbox and was returned
+    // as that request's answer. Tokens are never reused, so a late reply now finds no waiter and
+    // is dropped. Same structure as ensure_js_ack_router(), but with a headers callback, since
+    // request() returns the reply's headers.
+    asio::awaitable<status> ensure_request_router() {
+        while (m_request_router_setup_in_progress) {
+            auto waiter = std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
+            waiter->expires_at((std::chrono::steady_clock::time_point::max)());
+            m_request_router_waiters.push_back(waiter);
+            auto [wait_ec] = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
+            if (wait_ec && wait_ec != asio::error::operation_aborted) {
+                co_return status(wait_ec.message());
+            }
+        }
+
+        if (m_request_subscription && !m_request_inbox_base.empty()) {
+            co_return status();
+        }
+
+        m_request_router_setup_in_progress = true;
+        m_request_inbox_base = generate_inbox();
+        std::string subject_filter = m_request_inbox_base;
+        subject_filter += ".*";
+
+        auto [sub, sub_status] = co_await subscribe(
+            subject_filter,
+            [this](const message& msg) -> asio::awaitable<void> {
+                const std::string_view prefix(m_request_inbox_base);
+                const std::string_view subj(msg.subject);
+                if (prefix.empty() || subj.size() <= prefix.size() + 1 ||
+                    subj.substr(0, prefix.size()) != prefix || subj[prefix.size()] != '.') {
+                    co_return;
+                }
+                uint64_t token = 0;
+                if (!parse_int(subj.substr(prefix.size() + 1), token)) {
+                    co_return;
+                }
+                auto it = m_request_waiters.find(token);
+                if (it == m_request_waiters.end()) {
+                    co_return; // late reply to a request that already gave up
+                }
+                auto state = it->second;
+                m_request_waiters.erase(it);
+                if (!state->received.exchange(true)) {
+                    state->response = msg;
+                    if (state->wake_timer) state->wake_timer->cancel();
+                }
+                co_return;
+            });
+
+        if (sub_status.failed()) {
+            m_request_inbox_base.clear();
+        } else {
+            m_request_subscription = sub;
+        }
+
+        m_request_router_setup_in_progress = false;
+        while (!m_request_router_waiters.empty()) {
+            auto waiter = m_request_router_waiters.front();
+            m_request_router_waiters.pop_front();
+            if (waiter) waiter->cancel();
+        }
+        co_return sub_status;
+    }
 
     status parse_js_pub_ack_payload(string_view payload_sv, js_pub_ack& ack) {
         fast_json parser;
@@ -3660,70 +3757,52 @@ private:
             co_return std::pair<message, status>{{}, status(error_code::not_connected)};
         }
 
-        // Get inbox from pool (or generate new)
-        auto inbox = get_inbox();
-
-        // Create shared state for response
-        auto state = std::make_shared<request_state>();
-
-        // Subscribe to inbox with auto-unsubscribe after 1 message. Cancels
-        // wake_timer below the instant a reply arrives - both this callback
-        // and the wait it wakes run on m_strand (subscribe()'s dispatch for
-        // an on_message_with_headers_cb callback like this one always
-        // co_spawns onto m_strand, and request_impl redirected onto it
-        // above), so there's no race between setting response and the wait
-        // observing it.
-        auto [sub, sub_status] = co_await subscribe(
-            inbox,
-            [state](const message& response) -> asio::awaitable<void> {
-                if (!state->received.exchange(true)) {
-                    state->response = response;
-                    if (state->wake_timer) {
-                        state->wake_timer->cancel();
-                    }
-                }
-                co_return;
-            },
-            {.max_messages = 1});
-
-        if (sub_status.failed()) {
-            return_inbox(std::move(inbox));
-            co_return std::pair<message, status>{{}, sub_status};
+        auto router_status = co_await ensure_request_router();
+        if (router_status.failed()) {
+            co_return std::pair<message, status>{{}, router_status};
         }
 
-        // Publish request with reply-to inbox
+        const uint64_t token = ++m_request_next_token;
+        std::string reply_subject = m_request_inbox_base;
+        reply_subject.push_back('.');
+        reply_subject += std::to_string(token);
+
+        // The timer exists before the publish, so a reply that arrives while the publish is
+        // still completing cancels it and the wait below returns at once. (It used to be created
+        // after the publish: such a reply was recorded, but the request still slept out its
+        // whole timeout before returning it.)
+        auto state = std::make_shared<request_state>();
+        state->wake_timer = std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
+        state->wake_timer->expires_after(timeout);
+        m_request_waiters.emplace(token, state);
+
         status pub_status;
         if (headers.empty()) {
-            pub_status = co_await publish(subject, payload, inbox);
+            pub_status = co_await publish(subject, payload, optional<string_view>{reply_subject});
         } else {
-            pub_status = co_await publish(subject, payload, headers, inbox);
+            pub_status = co_await publish(subject, payload, headers, optional<string_view>{reply_subject});
         }
-
         if (pub_status.failed()) {
-            co_await unsubscribe(sub);
-            return_inbox(std::move(inbox));
+            m_request_waiters.erase(token);
             co_return std::pair<message, status>{{}, pub_status};
         }
 
-        // Wait for the response: a single timeout-bounded wait, woken early
-        // by the subscribe callback above via wake_timer->cancel() as soon
-        // as the reply arrives, rather than polling and re-checking
-        // received on a fixed interval.
-        state->wake_timer = std::make_shared<asio::steady_timer>(co_await asio::this_coro::executor);
-        state->wake_timer->expires_after(timeout);
-        auto [ec] = co_await state->wake_timer->async_wait(asio::as_tuple(asio::use_awaitable));
-
+        asio::error_code ec;
         if (!state->received.load()) {
-            co_await unsubscribe(sub);
-            return_inbox(std::move(inbox));
+            auto [wait_ec] = co_await state->wake_timer->async_wait(asio::as_tuple(asio::use_awaitable));
+            ec = wait_ec;
+        }
+
+        if (!state->received.exchange(true)) {
+            m_request_waiters.erase(token);
             if (ec && ec != asio::error::operation_aborted) {
                 co_return std::pair<message, status>{{}, status(ec.message())};
             }
             co_return std::pair<message, status>{{}, status(error_code::request_timeout)};
         }
-
-        // Return inbox to pool for reuse
-        return_inbox(std::move(inbox));
+        if (state->failure) {
+            co_return std::pair<message, status>{{}, *state->failure};
+        }
         co_return std::pair<message, status>{std::move(state->response), status()};
     }
 
@@ -5078,6 +5157,25 @@ private:
     }
 
     awaitable<status> do_connect(const connect_config& conf) {
+        // Closing the socket when the deadline passes fails whichever step is pending.
+        asio::steady_timer deadline(co_await asio::this_coro::executor);
+        bool timed_out = false;
+        if (conf.connect_timeout_ms > 0) {
+            deadline.expires_after(std::chrono::milliseconds(conf.connect_timeout_ms));
+            deadline.async_wait([this, &timed_out](const asio::error_code& ec) {
+                if (!ec) {
+                    timed_out = true;
+                    asio::error_code ignored;
+                    m_socket.cancel(ignored);
+                    m_socket.close(ignored);
+                }
+            });
+        }
+        struct cancel_on_exit {
+            asio::steady_timer& t;
+            ~cancel_on_exit() { t.cancel(); }
+        } cancel_deadline{deadline};
+
         try {
             tcp::resolver res(m_io);
             auto results =
@@ -5085,6 +5183,13 @@ private:
 
             if constexpr (std::is_same_v<SocketType, ssl_socket>) {
                 co_await reset_tls_stream(conf.address);
+            }
+
+            // stop() closes the socket, but async_connect opens a closed socket again: a stop()
+            // that arrived while this attempt was resolving would otherwise be overridden by a
+            // fresh connection.
+            if (m_stop_flag || timed_out) {
+                co_return status(error_code::connection_closed, "connection stopped");
             }
 
             co_await asio::async_connect(m_socket.lowest_layer(), results, use_awaitable);
@@ -5125,6 +5230,10 @@ private:
 
             co_await m_socket.async_handshake();
 
+            if (m_stop_flag) {
+                co_return status(error_code::connection_closed, "connection stopped");
+            }
+
             auto info = prepare_info(conf);
             auto write_status =
                 co_await guarded_socket_write(asio::buffer(info), "connect_info");
@@ -5134,6 +5243,9 @@ private:
 
             co_return status{};
         } catch (const std::system_error& e) {
+            if (timed_out) {
+                co_return status(error_code::connection_timeout, "connect timed out");
+            }
             co_return status(e.what());
         }
     }
@@ -5179,10 +5291,6 @@ private:
                                     conf.circuit_breaker_timeout_ms,
                                     conf.circuit_breaker_half_open_max);
 
-        // Initialize inbox pool
-        if (conf.inbox_pool_size > 0) {
-            m_inbox_pool = std::make_unique<inbox_pool>(conf.inbox_pool_size);
-        }
 
         // Store compression settings
         m_compression_threshold = conf.compression_threshold;
@@ -5336,6 +5444,18 @@ private:
                 }
                 m_js_ack_subscription.reset();
                 m_js_ack_inbox_base.clear();
+
+                // Same for request(): fail what is pending now rather than letting each one wait
+                // out its timeout, and rebuild the router (new inbox) on the next request.
+                fail_pending_requests(
+                    status(error_code::connection_closed, "connection disconnected"));
+                if (m_request_subscription) {
+                    m_request_subscription->cancel();
+                    std::lock_guard<std::mutex> lock(m_subs_mutex);
+                    m_subs.erase(m_request_subscription->sid());
+                }
+                m_request_subscription.reset();
+                m_request_inbox_base.clear();
 
                 m_is_connected = false;
                 asio::error_code ec;
@@ -5551,19 +5671,14 @@ private:
     }
 
     // Get inbox string - uses pool if available, otherwise generates new
+    // Always a fresh inbox. Inboxes were recycled through a pool, so a reply arriving after its
+    // request (or a js_fetch) had given up was delivered to whichever later caller reused that
+    // inbox. A new name costs a string concatenation.
     std::string get_inbox() {
-        if (m_inbox_pool) {
-            return m_inbox_pool->acquire();
-        }
         return generate_inbox();
     }
 
-    // Return inbox to pool (no-op if not using pool)
-    void return_inbox(std::string&& inbox) {
-        if (m_inbox_pool) {
-            m_inbox_pool->release(std::move(inbox));
-        }
-    }
+    void return_inbox(std::string&& /*inbox*/) {}
 
     std::atomic<uint64_t> m_sid;
     std::atomic<std::size_t> m_max_payload;
@@ -5586,6 +5701,13 @@ private:
     std::string m_js_ack_inbox_base;
     uint64_t m_js_ack_next_token{0};
     std::unordered_map<uint64_t, std::shared_ptr<js_ack_wait_state>> m_js_ack_waiters;
+    // request() reply routing - see ensure_request_router().
+    isubscription_sptr m_request_subscription;
+    std::string m_request_inbox_base;
+    uint64_t m_request_next_token{0};
+    std::unordered_map<uint64_t, std::shared_ptr<request_state>> m_request_waiters;
+    bool m_request_router_setup_in_progress{false};
+    std::deque<std::shared_ptr<asio::steady_timer>> m_request_router_waiters;
     bool m_js_ack_router_setup_in_progress{false};
     std::deque<std::shared_ptr<asio::steady_timer>> m_js_ack_router_waiters;
 
