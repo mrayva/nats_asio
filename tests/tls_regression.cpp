@@ -10,6 +10,7 @@
 #include <nats_asio/nats_asio.hpp>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace nats_asio;
 
@@ -114,6 +115,7 @@ struct tls_fake_server {
 
 struct client_result {
     int connected = 0;
+    std::vector<std::string> errors;
 };
 
 client_result run_tls_client(uint16_t port, const char* ca, int stop_after_connects,
@@ -135,7 +137,11 @@ client_result run_tls_client(uint16_t port, const char* ca, int stop_after_conne
             co_return;
         },
         [](iconnection&) -> asio::awaitable<void> { co_return; },
-        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, tls);
+        [&](iconnection&, string_view err) -> asio::awaitable<void> {
+            result.errors.emplace_back(err);
+            co_return;
+        },
+        tls);
     connect_config config;
     config.address = "127.0.0.1";
     config.port = port;
@@ -172,4 +178,8 @@ TEST(connection_tls, rejects_certificate_for_another_host) {
     auto result = run_tls_client(server.port(), kWrongCert, 1, std::chrono::milliseconds(500));
     EXPECT_EQ(result.connected, 0);
     EXPECT_EQ(server.connects.load(), 0);
+    // ...and say why, rather than retrying silently.
+    ASSERT_FALSE(result.errors.empty());
+    EXPECT_NE(result.errors[0].find("certificate verify failed"), std::string::npos)
+        << result.errors[0];
 }

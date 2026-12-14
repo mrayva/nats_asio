@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <asio.hpp>
 #include <atomic>
 #include <chrono>
@@ -783,5 +784,206 @@ TEST(header_parsing, status_line_becomes_status_and_description_headers) {
     ASSERT_EQ(p.size(), 1u);
     EXPECT_EQ(p[0].first, "X-Test");
     EXPECT_EQ(status_code_of(p), 0);
+}
+
+// Losing the connection under publish load makes in-flight writes fail, and each failure counts
+// towards the circuit breaker - so a dropped connection could open it. Nothing reset it when the
+// connection came back, so for circuit_breaker_timeout_ms (30 s) after a successful reconnect
+// every publish, request and KV call was rejected with "circuit breaker is open". The fake server
+// resets (RST) the first connection while 64 coroutines publish; with a threshold of 1 the write
+// in flight at that moment is enough to open the breaker. The first publish on the second
+// connection must go through.
+//
+// This also covers two bugs in the write queue that the same scenario hit: publishers still
+// queued at stop() were never woken (stale queue entries swallowed the hand-off, so the
+// io_context never finished), and writes queued on the dead connection went out on the new one.
+TEST(connection_lifecycle, circuit_breaker_does_not_outlive_a_reconnect) {
+    asio::io_context server_ioc;
+    asio::ip::tcp::acceptor acceptor(server_ioc,
+                                     asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acceptor.local_endpoint().port();
+    std::atomic<bool> client_done{false};
+
+    acceptor.non_blocking(true);
+    std::thread server([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            asio::error_code ec;
+            asio::ip::tcp::socket socket(server_ioc);
+            do {
+                acceptor.accept(socket, ec);
+                if (ec == asio::error::would_block)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (ec == asio::error::would_block && std::chrono::steady_clock::now() < deadline);
+            if (ec)
+                return;
+            socket.non_blocking(false);
+            send_info(socket, ec);
+            asio::streambuf buffer;
+            (void)read_line(socket, buffer, ec); // CONNECT
+            if (attempt == 0) {
+                // Let the publishers get going, then reset the connection mid-stream.
+                std::size_t seen = 0;
+                std::array<char, 65536> chunk;
+                while (!ec && seen < 512 * 1024)
+                    seen += socket.read_some(asio::buffer(chunk), ec);
+                socket.set_option(asio::socket_base::linger(true, 0), ec);
+                socket.close(ec);
+                continue;
+            }
+            std::array<char, 65536> chunk;
+            while (!ec && !client_done.load(std::memory_order_acquire))
+                (void)socket.read_some(asio::buffer(chunk), ec);
+        }
+    });
+
+    asio::io_context client_ioc;
+    asio::steady_timer watchdog(client_ioc);
+    std::atomic<int> connections{0};
+    std::string after_reconnect = "not attempted";
+    bool breaker_closed_on_reconnect = false;
+    const std::string payload(1024, 'p');
+    auto conn = create_connection(
+        client_ioc,
+        [&](iconnection& connection) -> asio::awaitable<void> {
+            if (connections.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                for (int i = 0; i < 64; ++i) {
+                    asio::co_spawn(
+                        client_ioc,
+                        [&]() -> asio::awaitable<void> {
+                            for (;;) {
+                                auto st = co_await connection.publish(
+                                    "load", std::span<const char>(payload.data(), payload.size()),
+                                    std::nullopt);
+                                if (st.failed())
+                                    co_return;
+                            }
+                        },
+                        asio::detached);
+                }
+                co_return;
+            }
+            breaker_closed_on_reconnect =
+                connection.circuit_breaker().state.load() == circuit_state::closed;
+            auto st = co_await connection.publish(
+                "after", std::span<const char>(payload.data(), payload.size()), std::nullopt);
+            after_reconnect = st.ok() ? "ok" : st.error();
+            client_done.store(true, std::memory_order_release);
+            watchdog.cancel();
+            connection.stop();
+        },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&, string_view) -> asio::awaitable<void> { co_return; }, std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    config.retry_initial_delay_ms = 1;
+    config.retry_max_delay_ms = 1;
+    config.retry_jitter_factor = 0;
+    config.circuit_breaker_threshold = 1;
+    conn->start(config);
+    watchdog.expires_after(std::chrono::seconds(3));
+    watchdog.async_wait([&](const asio::error_code& ec) {
+        if (!ec) {
+            client_done.store(true, std::memory_order_release);
+            conn->stop();
+        }
+    });
+    // Bounded, so a publisher left suspended forever fails the test instead of hanging it.
+    client_ioc.run_for(std::chrono::seconds(5));
+    const bool io_finished = client_ioc.stopped();
+    client_done.store(true, std::memory_order_release);
+    client_ioc.stop();
+    server.join();
+
+    EXPECT_EQ(connections.load(), 2);
+    EXPECT_TRUE(breaker_closed_on_reconnect);
+    EXPECT_EQ(after_reconnect, "ok");
+    EXPECT_TRUE(io_finished) << "operations still pending after stop() - a suspended publisher?";
+}
+
+// Failed connection attempts used to be retried silently - nothing reached the error callback,
+// so an application had no way to tell why it never connected. Connects to a port nobody
+// listens on and expects the failure to be reported with the address.
+TEST(connection_lifecycle, failed_connect_attempts_are_reported) {
+    uint16_t port = 0;
+    {
+        asio::io_context tmp;
+        asio::ip::tcp::acceptor probe(tmp,
+                                      asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+        port = probe.local_endpoint().port();
+    } // closed again: connecting to it is refused
+
+    asio::io_context client_ioc;
+    std::vector<std::string> errors;
+    std::shared_ptr<iconnection> conn;
+    conn = create_connection(
+        client_ioc, [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [&](iconnection& c, string_view err) -> asio::awaitable<void> {
+            errors.emplace_back(err);
+            if (errors.size() == 2)
+                c.stop();
+            co_return;
+        },
+        std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    config.retry_initial_delay_ms = 1;
+    config.retry_max_delay_ms = 1;
+    config.retry_jitter_factor = 0;
+    conn->start(config);
+    client_ioc.run_for(std::chrono::seconds(3));
+    conn->stop();
+
+    ASSERT_EQ(errors.size(), 2u);
+    const std::string expected = "connecting to 127.0.0.1:" + std::to_string(port) + " failed";
+    EXPECT_NE(errors[0].find(expected), std::string::npos) << errors[0];
+}
+
+// The reason a live connection dropped used to be swallowed (the disconnected callback carries
+// none); it now reaches the error callback.
+TEST(connection_lifecycle, lost_connection_reason_is_reported) {
+    asio::io_context server_ioc;
+    asio::ip::tcp::acceptor acceptor(server_ioc,
+                                     asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const auto port = acceptor.local_endpoint().port();
+    std::thread server([&] {
+        asio::error_code ec;
+        asio::ip::tcp::socket socket(server_ioc);
+        acceptor.accept(socket, ec);
+        if (ec)
+            return;
+        send_info(socket, ec);
+        asio::streambuf buffer;
+        (void)read_line(socket, buffer, ec); // CONNECT
+        socket.close(ec);                    // drop it
+    });
+
+    asio::io_context client_ioc;
+    std::vector<std::string> errors;
+    auto conn = create_connection(
+        client_ioc, [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [](iconnection&) -> asio::awaitable<void> { co_return; },
+        [&](iconnection& c, string_view err) -> asio::awaitable<void> {
+            errors.emplace_back(err);
+            c.stop();
+            co_return;
+        },
+        std::nullopt);
+
+    connect_config config;
+    config.address = "127.0.0.1";
+    config.port = port;
+    conn->start(config);
+    client_ioc.run_for(std::chrono::seconds(3));
+    conn->stop();
+    server.join();
+
+    ASSERT_FALSE(errors.empty());
+    EXPECT_EQ(errors[0], "connection lost: closed by the server");
 }
 

@@ -2637,7 +2637,7 @@ public:
 
         auto write_status = co_await guarded_socket_write(*buffers, "publish");
         if (write_status.failed()) {
-            m_circuit_breaker.record_failure();
+            record_write_failure(write_status);
             co_return write_status;
         }
 
@@ -3189,7 +3189,7 @@ public:
 
         auto write_status = co_await guarded_socket_write(*buffers, "publish_headers");
         if (write_status.failed()) {
-            m_circuit_breaker.record_failure();
+            record_write_failure(write_status);
             co_return write_status;
         }
 
@@ -3506,9 +3506,35 @@ private:
         m_socket.cancel(ec);
         m_socket.close(ec);
 
+        // Every waiter is woken here and gives up (it sees m_stop_flag), so the queue is emptied
+        // too. Leaving the entries in place made them stale: a woken waiter that queued itself
+        // again sat behind its own dead entry, and the next hand-off popped the dead one - a lost
+        // wake-up that left publishers suspended forever.
         for (auto& waiter : m_write_waiters) {
             if (waiter) {
                 waiter->cancel(ec);
+            }
+        }
+        m_write_waiters.clear();
+    }
+
+    // A write abandoned because its connection went away (connection_closed) says nothing about
+    // the health of the next connection, so it doesn't count towards the circuit breaker.
+    void record_write_failure(const status& s) {
+        if (s.code() != error_code::connection_closed) {
+            m_circuit_breaker.record_failure();
+        }
+    }
+
+    // Hands the write lock to the next queued writer, if any (one at a time, to avoid a
+    // thundering herd).
+    void wake_next_writer() {
+        while (!m_write_waiters.empty()) {
+            auto waiter = m_write_waiters.front();
+            m_write_waiters.pop_front();
+            if (waiter) {
+                waiter->cancel();
+                return;
             }
         }
     }
@@ -3521,6 +3547,7 @@ private:
                              "guarded_socket_write must run on strand");
         }
 
+        const uint64_t epoch = m_connection_epoch;
         while (m_write_in_progress) {
             ++m_write_contention_count;
 
@@ -3530,7 +3557,17 @@ private:
 
             auto [wait_ec] = co_await waiter->async_wait(asio::as_tuple(asio::use_awaitable));
             if (wait_ec && wait_ec != asio::error::operation_aborted) {
+                wake_next_writer();
                 co_return status(wait_ec.message());
+            }
+            // The connection this write was meant for is gone. Writing anyway would put it on
+            // the next connection - possibly before that connection's CONNECT, or into a TLS
+            // stream that hasn't finished its handshake. Pass the lock on and give up; callers
+            // with retries (publish) try again on the new connection.
+            if (m_stop_flag || m_connection_epoch != epoch) {
+                wake_next_writer();
+                co_return status(error_code::connection_closed,
+                                 "connection lost while waiting to write");
             }
         }
 
@@ -3540,15 +3577,7 @@ private:
             co_await asio::async_write(m_socket, buffers, asio::as_tuple(asio::use_awaitable));
 
         m_write_in_progress = false;
-
-        // Wake exactly one waiter to avoid thundering-herd rescheduling on high contention.
-        if (!m_write_waiters.empty()) {
-            auto waiter = m_write_waiters.front();
-            m_write_waiters.pop_front();
-            if (waiter) {
-                waiter->cancel();
-            }
-        }
+        wake_next_writer();
 
         if (ec) {
             co_return status(ec.message());
@@ -5432,6 +5461,13 @@ private:
 
             if (!m_is_connected) {
                 auto s = co_await do_connect(conf);
+                if (s.failed() && !m_stop_flag && m_error_cb) {
+                    // Failed attempts were retried silently: a rejected TLS certificate, an auth
+                    // error or an unreachable server left the caller with no hint why it never
+                    // connected. Backoff bounds how often this fires.
+                    co_await m_error_cb(*this, fmt::format("connecting to {}:{} failed: {}",
+                                                           conf.address, conf.port, s.error()));
+                }
                 if (s.failed()) {
                     // Check max attempts (0 = unlimited)
                     if (conf.retry_max_attempts > 0 && retry_count >= conf.retry_max_attempts) {
@@ -5477,6 +5513,12 @@ private:
                                            std::memory_order_release);
                 m_pings_outstanding.store(0, std::memory_order_release);
 
+                // Write failures from the connection that just went away - the in-flight writes
+                // of a dropped socket easily reach the threshold - would otherwise keep the
+                // breaker open, rejecting every publish, request and KV call on this healthy new
+                // connection for circuit_breaker_timeout_ms (30 s by default).
+                m_circuit_breaker.reset();
+
                 m_is_connected = true;
 
                 // Server-side subscriptions do not survive a TCP reconnect.
@@ -5485,6 +5527,7 @@ private:
                 auto resubscribe_status = co_await restore_subscriptions();
                 if (resubscribe_status.failed()) {
                     m_is_connected = false;
+                    ++m_connection_epoch;
                     asio::error_code ec;
                     m_socket.close(ec);
                     if (m_error_cb) {
@@ -5522,6 +5565,7 @@ private:
             }
 
             bool should_disconnect = false;
+            std::string disconnect_reason;
             try {
                 co_await asio::async_read_until(m_socket, m_buf, std::string(protocol::crlf), asio::use_awaitable);
 
@@ -5538,8 +5582,19 @@ private:
                     }
                     should_disconnect = true;
                 }
-            } catch (const std::system_error&) {
+            } catch (const std::system_error& e) {
                 should_disconnect = true;
+                // operation_aborted: this side closed the socket on purpose (stop(), or the ping
+                // loop, which reports its own reason).
+                if (e.code() != asio::error::operation_aborted) {
+                    disconnect_reason = e.code() == asio::error::eof ? "closed by the server"
+                                                                     : e.code().message();
+                }
+            }
+
+            if (should_disconnect && !disconnect_reason.empty() && !m_stop_flag && m_error_cb) {
+                // The disconnected callback carries no reason; report it here.
+                co_await m_error_cb(*this, fmt::format("connection lost: {}", disconnect_reason));
             }
 
             if (should_disconnect) {
@@ -5566,6 +5621,7 @@ private:
                 m_request_inbox_base.clear();
 
                 m_is_connected = false;
+                ++m_connection_epoch; // queued writes for this connection give up
                 asio::error_code ec;
                 m_socket.close(ec);
                 m_buf.consume(m_buf.size());
@@ -5842,6 +5898,8 @@ private:
     std::atomic<uint64_t> m_write_ops{0};
     std::atomic<uint64_t> m_write_bytes{0};
     std::deque<std::shared_ptr<asio::steady_timer>> m_write_waiters;
+    // Bumped on every disconnect (strand only); see guarded_socket_write.
+    uint64_t m_connection_epoch{0};
 
     // KV prefix cache for efficient subject building
     mutable kv_prefix_cache m_kv_cache;
