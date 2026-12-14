@@ -4484,53 +4484,67 @@ private:
 
         // Get cached prefixes for this bucket
         auto prefixes = m_kv_cache.get(bucket);
-
-        // Request body with subjects filter (use nlohmann for building)
-        nlohmann::json req;
-        req["subjects_filter"] = m_kv_cache.kv_subject(bucket, key_pattern);
-
-        auto payload_str = req.dump();
-        std::span<const char> payload(payload_str.data(), payload_str.size());
-
-        auto [response, req_status] = co_await request_impl(prefixes.stream_info, payload, {}, timeout);
-
-        if (req_status.failed()) {
-            co_return std::pair<std::vector<std::string>, status>{{}, req_status};
-        }
-
-        // Parse response using simdjson
-        std::vector<std::string> keys;
-        fast_json parser;
-        string_view resp_sv(response.payload.data(), response.payload.size());
-
-        if (!parser.parse(resp_sv)) {
-            co_return std::pair<std::vector<std::string>, status>{{}, status(fmt::format("failed to parse response: {}", parser.error()))};
-        }
-
-        // Check for error
-        if (parser.contains("error")) {
-            auto err_desc = parser.get_error_description();
-            co_return std::pair<std::vector<std::string>, status>{{}, status(err_desc.empty() ? "stream info failed" : std::string(err_desc))};
-        }
-
-        // Extract keys from state.subjects map using cached prefix
-        // Format: { "state": { "subjects": { "$KV.bucket.key1": 1, "$KV.bucket.key2": 1, ... } } }
         const auto& prefix = prefixes.kv_prefix;
-        auto state = parser.doc()["state"];
-        if (!state.error()) {
-            auto subjects = state["subjects"];
-            if (!subjects.error()) {
-                auto obj = subjects.get_object();
-                if (!obj.error()) {
-                    for (auto [subject_key, count] : obj.value()) {
-                        std::string_view subject(subject_key);
-                        // Strip the $KV.bucket. prefix to get the key name
-                        if (subject.size() > prefix.size() && subject.substr(0, prefix.size()) == prefix) {
-                            keys.emplace_back(subject.substr(prefix.size()));
+        const std::string filter = m_kv_cache.kv_subject(bucket, key_pattern);
+
+        // STREAM.INFO with subjects_filter returns the matching subjects one page at a time (the
+        // server caps a page at 100,000 subjects) with the total and this page's offset, so keep
+        // asking from the next offset until every subject has been seen. Stopping after the first
+        // page silently dropped every key past the first 100,000.
+        std::vector<std::string> keys;
+        uint64_t offset = 0;
+        for (;;) {
+            nlohmann::json req;
+            req["subjects_filter"] = filter;
+            if (offset > 0) req["offset"] = offset;
+
+            auto payload_str = req.dump();
+            std::span<const char> payload(payload_str.data(), payload_str.size());
+
+            auto [response, req_status] = co_await request_impl(prefixes.stream_info, payload, {}, timeout);
+
+            if (req_status.failed()) {
+                co_return std::pair<std::vector<std::string>, status>{{}, req_status};
+            }
+
+            fast_json parser;
+            string_view resp_sv(response.payload.data(), response.payload.size());
+
+            if (!parser.parse(resp_sv)) {
+                co_return std::pair<std::vector<std::string>, status>{{}, status(fmt::format("failed to parse response: {}", parser.error()))};
+            }
+
+            if (parser.contains("error")) {
+                auto err_desc = parser.get_error_description();
+                co_return std::pair<std::vector<std::string>, status>{{}, status(err_desc.empty() ? "stream info failed" : std::string(err_desc))};
+            }
+
+            // Format: { "total": N, "offset": O, "limit": L,
+            //           "state": { "subjects": { "$KV.bucket.key1": 1, ... } } }
+            uint64_t page_count = 0;
+            auto state = parser.doc()["state"];
+            if (!state.error()) {
+                auto subjects = state["subjects"];
+                if (!subjects.error()) {
+                    auto obj = subjects.get_object();
+                    if (!obj.error()) {
+                        for (auto [subject_key, count] : obj.value()) {
+                            (void)count;
+                            ++page_count;
+                            std::string_view subject(subject_key);
+                            // Strip the $KV.bucket. prefix to get the key name
+                            if (subject.size() > prefix.size() && subject.substr(0, prefix.size()) == prefix) {
+                                keys.emplace_back(subject.substr(prefix.size()));
+                            }
                         }
                     }
                 }
             }
+
+            // A server too old to page reports no total: its one reply was everything.
+            const uint64_t total = parser.get_uint("total", 0);
+            offset += page_count;
+            if (page_count == 0 || offset >= total) break;
         }
 
         co_return std::pair<std::vector<std::string>, status>{std::move(keys), status()};
@@ -5088,7 +5102,7 @@ private:
             std::string header;
             std::istream is(&m_buf);
             auto s = co_await protocol_parser::parse_header(
-                header, is, *this, m_max_payload.load(std::memory_order_acquire));
+                header, is, *this, m_max_incoming_bytes);
             if (s.failed()) {
                 co_return s;
             }
@@ -5112,6 +5126,8 @@ private:
         std::string header;
         uint32_t retry_delay_ms = conf.retry_initial_delay_ms;
         uint32_t retry_count = 0;
+
+        m_max_incoming_bytes = conf.max_incoming_bytes;
 
         // Store ping configuration
         m_ping_interval_ms = conf.ping_interval_ms;
@@ -5256,7 +5272,7 @@ private:
                 std::istream is(&m_buf);
                 m_protocol_error = false;
                 auto s = co_await protocol_parser::parse_header(
-                    header, is, *this, m_max_payload.load(std::memory_order_acquire));
+                    header, is, *this, m_max_incoming_bytes);
                 if (s.failed() || m_protocol_error) {
                     if (m_error_cb) {
                         auto message = s.failed()
@@ -5533,6 +5549,8 @@ private:
     on_error_cb m_error_cb;
 
     asio::streambuf m_buf;
+    // See connect_config::max_incoming_bytes. Set by run() before the first read.
+    std::size_t m_max_incoming_bytes = 64 * 1024 * 1024;
 
     // Buffer pools for reduced allocations in hot paths
     mutable buffer_pools m_pools;

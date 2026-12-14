@@ -635,6 +635,12 @@ struct connect_config {
     uint32_t retry_max_attempts = 0;         // 0 = unlimited retries
     float retry_jitter_factor = 0.5f;        // Jitter factor (0.0-1.0), adds ±jitter% randomness
 
+    // Largest message this client accepts from the server, in bytes (0 = no limit). Deliberately
+    // separate from the server's advertised max_payload, which only limits what clients PUBLISH:
+    // the server's own replies - JetStream API responses such as a STREAM.INFO subject listing -
+    // can be far larger, and rejecting those as protocol errors dropped the connection.
+    std::size_t max_incoming_bytes = 64 * 1024 * 1024;
+
     // Socket buffer tuning (0 = use system defaults)
     uint32_t send_buffer_size = 0;     // SO_SNDBUF - send buffer size in bytes
     uint32_t recv_buffer_size = 0;     // SO_RCVBUF - receive buffer size in bytes
@@ -878,7 +884,10 @@ struct iconnection {
               std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) = 0;
 
     // List all keys in a KV bucket
-    // Returns vector of key names (without the $KV.bucket. prefix)
+    // Returns vector of key names (without the $KV.bucket. prefix), however many there are (the
+    // server returns at most 100,000 per reply; this follows every page). Read from the stream's
+    // subject list, so a key whose latest entry is a delete or purge marker is still listed until
+    // the bucket's max_age or a compaction removes that marker - kv_get() it to tell the two apart.
     [[nodiscard]] virtual asio::awaitable<std::pair<std::vector<std::string>, status>>
     kv_keys(string_view bucket,
             std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) = 0;

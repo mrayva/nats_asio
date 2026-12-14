@@ -1086,6 +1086,97 @@ using test_case_fn = std::function<asio::awaitable<bool>(
 // Runs one test case on its own fresh io_context (each case owns its
 // connection's lifetime start to finish) under a hard timeout, and prints a
 // PASS/FAIL line matching nats_tool_integration.sh's convention.
+// kv_keys() used to return only the first reply of STREAM.INFO's subject listing, which the
+// server caps at 100,000 subjects - a bucket with more keys silently came back truncated. Fills
+// a memory bucket past one page (core publishes straight to the KV subjects, which the stream
+// stores like any put) and requires every key back, once each.
+asio::awaitable<bool> kv_keys_returns_every_key_past_one_server_page(
+    asio::io_context& ioc, const std::string& host, uint16_t port,
+    std::shared_ptr<spdlog::logger> log) {
+    auto conn = nats_asio::connect(ioc, host, port);
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    for (int i = 0; i < 100 && !conn->is_connected(); ++i) {
+        timer.expires_after(std::chrono::milliseconds(50));
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    if (!conn->is_connected()) {
+        log->error("could not connect to nats-server");
+        co_return false;
+    }
+
+    constexpr std::size_t kKeys = 100'050; // just past the server's 100,000-subject page
+    const std::string bucket = "regression_kv_keys_paging";
+    const std::string stream = "KV_" + bucket;
+    auto api = [&](const std::string& subject, const std::string& body)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        co_return co_await conn->request(subject, std::span<const char>(body.data(), body.size()),
+                                         std::chrono::milliseconds(10000));
+    };
+    (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
+    {
+        auto [resp, s] = co_await api("$JS.API.STREAM.CREATE." + stream,
+            "{\"name\":\"" + stream + "\",\"subjects\":[\"$KV." + bucket + ".>\"],"
+            "\"retention\":\"limits\",\"max_msgs_per_subject\":1,\"discard\":\"new\","
+            "\"storage\":\"memory\",\"num_replicas\":1,\"allow_direct\":true}");
+        std::string body(resp.payload.begin(), resp.payload.end());
+        if (s.failed() || body.find("\"error\"") != std::string::npos) {
+            log->error("failed to create bucket stream: {} {}", s.error(), body);
+            conn->stop();
+            co_return false;
+        }
+    }
+
+    const std::string value = "v";
+    for (std::size_t i = 0; i < kKeys; ++i) {
+        auto st = conn->publish_queued(fmt::format("$KV.{}.k{}", bucket, i),
+                                       std::span<const char>(value.data(), value.size()));
+        if (st.failed()) {
+            log->error("publish_queued failed at {}: {}", i, st.error());
+            conn->stop();
+            co_return false;
+        }
+        if (i % 4096 == 0) (void)co_await conn->flush();
+    }
+    (void)co_await conn->flush();
+
+    // Wait until the stream holds every key.
+    uint64_t stored = 0;
+    for (int i = 0; i < 200 && stored < kKeys; ++i) {
+        auto [resp, s] = co_await api("$JS.API.STREAM.INFO." + stream, "{}");
+        if (s.ok()) {
+            auto j = nlohmann::json::parse(std::string(resp.payload.begin(), resp.payload.end()),
+                                           nullptr, false);
+            if (!j.is_discarded()) stored = j["state"].value("messages", uint64_t{0});
+        }
+        if (stored < kKeys) {
+            timer.expires_after(std::chrono::milliseconds(25));
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+    }
+
+    bool ok = true;
+    if (stored != kKeys) {
+        log->error("stream stored {} of {} keys", stored, kKeys);
+        ok = false;
+    } else {
+        auto [keys, s] = co_await conn->kv_keys(bucket, std::chrono::milliseconds(10000));
+        std::sort(keys.begin(), keys.end());
+        const auto unique = static_cast<std::size_t>(
+            std::unique(keys.begin(), keys.end()) - keys.begin());
+        if (s.failed()) {
+            log->error("kv_keys failed: {}", s.error());
+            ok = false;
+        } else if (keys.size() != kKeys || unique != kKeys) {
+            log->error("kv_keys returned {} keys ({} unique), expected {}", keys.size(), unique, kKeys);
+            ok = false;
+        }
+    }
+
+    (void)co_await api("$JS.API.STREAM.DELETE." + stream, "");
+    conn->stop();
+    co_return ok;
+}
+
 bool run_case(const std::string& name, const std::string& host, uint16_t port,
               const std::shared_ptr<spdlog::logger>& log, test_case_fn test_fn) {
     asio::io_context ioc;
@@ -1144,6 +1235,9 @@ int main() {
                       host, port, log,
                       ensure_stream_for_subject_creates_updates_and_leaves_existing_subjects) &&
              all_ok;
+
+    all_ok = run_case("kv_keys_returns_every_key_past_one_server_page", host, port, log,
+                      kv_keys_returns_every_key_past_one_server_page) && all_ok;
 
     return all_ok ? 0 : 1;
 }
