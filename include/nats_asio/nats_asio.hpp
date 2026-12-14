@@ -43,6 +43,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #include <asio/read_until.hpp>
 #include <asio/ssl/context.hpp>
 #include <asio/ssl/stream.hpp>
+#include <asio/ssl/host_name_verification.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
@@ -1419,9 +1420,17 @@ struct uni_socket {
         co_await asio::async_read_until(m_socket, buf, separator);
     }
 
+    // Reads one CRLF-terminated line from beneath any TLS layer - the server's INFO, which NATS
+    // sends in plaintext before the client starts the TLS handshake.
     template <class Buf>
     asio::awaitable<void> async_read_until_raw(Buf& buf) {
-        co_await asio::async_read_until(get_lowest_layer(m_socket), buf, std::string(protocol::crlf));
+        if constexpr (requires { m_socket.next_layer(); }) {
+            co_await asio::async_read_until(m_socket.next_layer(), buf, std::string(protocol::crlf),
+                                            asio::use_awaitable);
+        } else {
+            co_await asio::async_read_until(m_socket, buf, std::string(protocol::crlf),
+                                            asio::use_awaitable);
+        }
     }
 
     template <class Buf, class Transfer>
@@ -5074,6 +5083,10 @@ private:
             auto results =
                 co_await res.async_resolve(conf.address, std::to_string(conf.port), use_awaitable);
 
+            if constexpr (std::is_same_v<SocketType, ssl_socket>) {
+                co_await reset_tls_stream(conf.address);
+            }
+
             co_await asio::async_connect(m_socket.lowest_layer(), results, use_awaitable);
 
             // Disable Nagle's algorithm for lower latency
@@ -5097,7 +5110,10 @@ private:
                     asio::socket_base::receive_buffer_size(conf.recv_buffer_size));
             }
 
-            co_await asio::async_read_until(m_socket, m_buf, std::string(protocol::crlf), use_awaitable);
+            // INFO comes before the TLS handshake, in plaintext: reading it through the TLS stream
+            // (as this used to) fed it to OpenSSL as a handshake record, so no TLS connection
+            // could ever be established.
+            co_await m_socket.async_read_until_raw(m_buf);
 
             std::string header;
             std::istream is(&m_buf);
@@ -5120,6 +5136,30 @@ private:
         } catch (const std::system_error& e) {
             co_return status(e.what());
         }
+    }
+
+    // A TLS stream can't be reused once it has been shut down or failed - its OpenSSL state
+    // belongs to the previous session, and reconnecting with it looped through "successful"
+    // connects that failed on the first read (thousands per second). Every connection attempt
+    // therefore gets a fresh stream, after any write still unwinding on the old one has finished
+    // (its completion handler references that stream). The fresh stream sends SNI and checks the
+    // server's certificate against `host` - previously any certificate the CA had signed was
+    // accepted, whatever host it was issued for.
+    asio::awaitable<void> reset_tls_stream(const std::string& host) {
+        asio::steady_timer wait(co_await asio::this_coro::executor);
+        for (int i = 0; i < 1000 && m_write_in_progress; ++i) {
+            wait.expires_after(std::chrono::milliseconds(1));
+            co_await wait.async_wait(asio::as_tuple(asio::use_awaitable));
+        }
+        m_socket = uni_socket<SocketType>(m_io, *m_ssl_ctx);
+        auto& stream = m_socket.socket();
+        asio::error_code ec;
+        const auto address = asio::ip::make_address(host, ec);
+        if (ec) {
+            // SNI carries host names only, never IP literals.
+            SSL_set_tlsext_host_name(stream.native_handle(), host.c_str());
+        }
+        stream.set_verify_callback(asio::ssl::host_name_verification(host));
     }
 
     asio::awaitable<void> run(const connect_config& conf) {
@@ -5685,10 +5725,16 @@ asio::awaitable<status> js_subscription<SocketType>::send_ack_batch(
 }
 
 inline void load_certificates(const ssl_config& conf, ssl::context& ctx) {
-    ctx.set_options(ssl::context::tls_client);
+    // (This used to pass ssl::context::tls_client - a method, not an option - to set_options(),
+    // setting whatever option bits that enum value happened to equal.)
+    ctx.set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 |
+                    ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
 
     if (conf.verify) {
         ctx.set_verify_mode(ssl::verify_peer);
+        if (conf.ca.empty()) {
+            ctx.set_default_verify_paths(); // no CA given: trust the system store
+        }
     } else {
         ctx.set_verify_mode(ssl::verify_none);
     }
@@ -5713,7 +5759,9 @@ inline iconnection_sptr create_connection(aio& io, const on_connected_cb& connec
                                           const on_error_cb& error_cb,
                                           optional<ssl_config> ssl_conf) {
     if (ssl_conf.has_value()) {
-        auto ssl_ctx = std::make_shared<ssl::context>(ssl::context::tlsv12_client);
+        // tls_client negotiates TLS 1.2 or 1.3 (older versions are disabled in load_certificates);
+        // tlsv12_client pinned 1.2.
+        auto ssl_ctx = std::make_shared<ssl::context>(ssl::context::tls_client);
         load_certificates(ssl_conf.value(), *ssl_ctx);
         return std::make_shared<connection<ssl_socket>>(io, connected_cb, disconnected_cb, error_cb,
                                                         ssl_ctx);

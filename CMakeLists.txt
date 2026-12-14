@@ -259,6 +259,7 @@ if(NATS_ASIO_BUILD_TESTS)
         tests/check1.cpp
         tests/check2.cpp
         tests/connection_regression.cpp
+        tests/tls_regression.cpp
     )
     target_include_directories(parser_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/samples
