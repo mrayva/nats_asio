@@ -177,6 +177,12 @@ if(NATS_ASIO_BUILD_SAMPLES)
     # turn a columnar-shaped record - every top-level field an equal-length
     # array, e.g. pg_zerialize's rows_to_<fmt>_columnar() output - back into
     # a JSON array of per-row objects.
+    #
+    # e4c460b: readers hardened against malformed input (nesting limit,
+    # bounds/overflow fixes in every protocol, found by fuzzing), faster
+    # msgpack/BEVE paths and columnar fixes, and zerialize's own pins bumped
+    # (glaze v9.1.0, jsoncons v1.10.0, flatbuffers v26.12.11, yyjson 0.13.0,
+    # msgpack-c c-7.0.2).
     set(ZERIALIZE_ENABLE_BEVE ON CACHE BOOL "Enable BEVE (via glaze) for nats_tool's --format" FORCE)
     # nats_tool uses none of zerialize's tensor backends; without these each fresh configure
     # downloads xtl, xsimd, xtensor and Eigen for nothing.
@@ -187,7 +193,7 @@ if(NATS_ASIO_BUILD_SAMPLES)
     FetchContent_Declare(
         zerialize
         GIT_REPOSITORY https://github.com/mrayva/zerialize.git
-        GIT_TAG        fd4710e2251a24a6ccf7fd32e67546f6242c408c
+        GIT_TAG        e4c460b44b65789807aee2cd45c7270d12c5707a
     )
     FetchContent_MakeAvailable(zerialize)
 
