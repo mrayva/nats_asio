@@ -178,7 +178,7 @@ if(NATS_ASIO_BUILD_SAMPLES)
     # array, e.g. pg_zerialize's rows_to_<fmt>_columnar() output - back into
     # a JSON array of per-row objects.
     #
-    # e4c460b: readers hardened against malformed input (nesting limit,
+    # b99bc1e: readers hardened against malformed input (nesting limit,
     # bounds/overflow fixes in every protocol, found by fuzzing), faster
     # msgpack/BEVE paths and columnar fixes, and zerialize's own pins bumped
     # (glaze v9.1.0, jsoncons v1.10.0, flatbuffers v26.12.11, yyjson 0.13.0,
@@ -193,7 +193,7 @@ if(NATS_ASIO_BUILD_SAMPLES)
     FetchContent_Declare(
         zerialize
         GIT_REPOSITORY https://github.com/mrayva/zerialize.git
-        GIT_TAG        e4c460b44b65789807aee2cd45c7270d12c5707a
+        GIT_TAG        b99bc1e9dc0f8bbcf5a0d5881492c50a10ebd31a
     )
     FetchContent_MakeAvailable(zerialize)
 
