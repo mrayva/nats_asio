@@ -178,6 +178,10 @@ if(NATS_ASIO_BUILD_SAMPLES)
     # array, e.g. pg_zerialize's rows_to_<fmt>_columnar() output - back into
     # a JSON array of per-row objects.
     set(ZERIALIZE_ENABLE_BEVE ON CACHE BOOL "Enable BEVE (via glaze) for nats_tool's --format" FORCE)
+    # nats_tool uses none of zerialize's tensor backends; without these each fresh configure
+    # downloads xtl, xsimd, xtensor and Eigen for nothing.
+    set(ZERIALIZE_ENABLE_XTENSOR OFF CACHE BOOL "nats_tool does not use zerialize's xtensor backend" FORCE)
+    set(ZERIALIZE_ENABLE_EIGEN OFF CACHE BOOL "nats_tool does not use zerialize's Eigen backend" FORCE)
     include(FetchContent)
     set(JSONCONS_BUILD_TESTS OFF CACHE BOOL "Disable jsoncons tests when vendored" FORCE)
     FetchContent_Declare(

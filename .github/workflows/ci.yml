@@ -13,7 +13,7 @@ jobs:
   co-await-bindings:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: No structured bindings initialized by co_await
         run: python3 scripts/check_co_await_bindings.py
 
@@ -55,7 +55,7 @@ jobs:
     name: ${{ matrix.name }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build
@@ -74,9 +74,9 @@ jobs:
           sudo apt-get install -y -V libarrow-dev
 
       - name: Set up vcpkg
-        uses: lukka/run-vcpkg@v11.6
+        uses: lukka/run-vcpkg@v11.7
         with:
-          vcpkgGitCommitId: 194964eec5d5601aef90b456d553412f0b2b0ea5
+          vcpkgGitCommitId: c3d02286b1bb3372a9fd90d7334029d16ad39901
 
       - name: Configure
         run: >-
@@ -173,7 +173,7 @@ jobs:
     name: gcc-${{ matrix.gcc }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install build tools
         run: >-
@@ -181,9 +181,9 @@ jobs:
           ca-certificates cmake curl git ninja-build perl pkg-config tar unzip zip
 
       - name: Set up vcpkg
-        uses: lukka/run-vcpkg@v11.6
+        uses: lukka/run-vcpkg@v11.7
         with:
-          vcpkgGitCommitId: 194964eec5d5601aef90b456d553412f0b2b0ea5
+          vcpkgGitCommitId: c3d02286b1bb3372a9fd90d7334029d16ad39901
 
       - name: Configure
         run: >-

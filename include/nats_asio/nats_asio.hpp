@@ -3595,9 +3595,9 @@ private:
         m_stop_flag.store(true, std::memory_order_release);
         m_is_connected.store(false, std::memory_order_release);
         asio::error_code ec;
-        m_reconnect_timer.cancel(ec);
-        m_ping_timer.cancel(ec);
-        m_flush_timer.cancel(ec);
+        m_reconnect_timer.cancel();
+        m_ping_timer.cancel();
+        m_flush_timer.cancel();
         m_socket.cancel(ec);
         m_socket.close(ec);
 
@@ -3607,7 +3607,7 @@ private:
         // wake-up that left publishers suspended forever.
         for (auto& waiter : m_write_waiters) {
             if (waiter) {
-                waiter->cancel(ec);
+                waiter->cancel();
             }
         }
         m_write_waiters.clear();

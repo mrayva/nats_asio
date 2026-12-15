@@ -725,7 +725,7 @@ private:
         int expected = 0;
         if (state->compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
             asio::error_code ignored;
-            timer.cancel(ignored);
+            timer.cancel();
         } else {
             while (state->load(std::memory_order_acquire) == 2) {
                 co_await asio::post(executor, asio::use_awaitable);

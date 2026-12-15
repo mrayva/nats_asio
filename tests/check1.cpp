@@ -42,7 +42,7 @@ TEST(small_messages, ping) {
     parser_mock m;
     std::string payload("PING\r\n");
     std::string header;
-    EXPECT_CALL(m, on_ping()).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_ping()).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -56,7 +56,7 @@ TEST(small_messages, pong) {
     parser_mock m;
     std::string payload("PONG\r\n");
     std::string header;
-    EXPECT_CALL(m, on_pong()).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_pong()).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -70,7 +70,7 @@ TEST(small_messages, ok) {
     parser_mock m;
     std::string payload("+OK\r\n");
     std::string header;
-    EXPECT_CALL(m, on_ok()).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_ok()).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -85,7 +85,7 @@ TEST(payload_messages, err) {
     string_view msg("some big error");
     auto payload = fmt::format("-ERR {}\r\n", msg);
     std::string header;
-    EXPECT_CALL(m, on_error(msg)).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_error(msg)).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -100,7 +100,7 @@ TEST(payload_messages, info) {
     string_view info_msg(R"({"verbose":false,"pedantic":false,"tls_required":false})");
     auto payload = fmt::format("INFO {}\r\n", info_msg);
     std::string header;
-    EXPECT_CALL(m, on_info(info_msg)).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_info(info_msg)).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -116,7 +116,7 @@ TEST(payload_messages, info_with_overflow) {
     std::string header;
     auto payload = fmt::format("INFO {}\r\n", info_msg);
     auto payload_over = payload + "-ERR abrakadabra\r\n";
-    EXPECT_CALL(m, on_info(info_msg)).WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+    EXPECT_CALL(m, on_info(info_msg)).WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload_over);
@@ -139,14 +139,14 @@ TEST(payload_messages, on_message) {
         fmt::format("MSG {} {} {} {}\r\n{}\r\n", subject, sid, reply_to, msg_size, msg);
 
     EXPECT_CALL(m, on_message(subject, sid, optional<string_view>(), msg_size))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     EXPECT_CALL(m, on_message(subject, sid, optional<string_view>(reply_to), msg_size))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     EXPECT_CALL(m, consumed(msg_size + 2))
         .Times(2)
-        .WillRepeatedly(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillRepeatedly(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
@@ -178,10 +178,10 @@ TEST(payload_messages, on_message_binary) {
     std::string header;
 
     EXPECT_CALL(m, on_message(subject, sid, optional<string_view>(), msg_size))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     EXPECT_CALL(m, consumed(msg_size + 2))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::string payload_data(buffer.begin(), buffer.end());
@@ -212,10 +212,10 @@ TEST(payload_messages, on_message_not_full) {
     auto payload = fmt::format("MSG {} {} {}\r\n{}", subject, sid, msg_size, msg);
 
     EXPECT_CALL(m, on_message(subject, sid, optional<string_view>(), msg_size))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     EXPECT_CALL(m, consumed(msg_size + 2))
-        .WillOnce(testing::InvokeWithoutArgs(make_ready_awaitable));
+        .WillOnce(make_ready_awaitable);
 
     async_process([&]() -> asio::awaitable<void> {
         std::stringstream ss(payload);
